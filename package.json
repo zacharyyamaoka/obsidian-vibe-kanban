@@ -1,0 +1,18 @@
+{
+  "name": "obsidian-vibe-kanban",
+  "version": "0.1.0",
+  "private": true,
+  "description": "File-first, Vibe Kanban-inspired project management for Obsidian.",
+  "scripts": {
+    "build": "node esbuild.config.mjs production",
+    "dev": "node esbuild.config.mjs watch",
+    "typecheck": "tsc --noEmit",
+    "test": "node scripts/build-test.mjs && node --test tests/*.test.cjs",
+    "verify": "npm run typecheck && npm test && npm run build"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.12",
+    "obsidian": "1.12.3",
+    "typescript": "5.9.3"
+  }
+}

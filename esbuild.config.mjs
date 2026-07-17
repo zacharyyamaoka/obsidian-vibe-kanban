@@ -1,0 +1,33 @@
+import esbuild from 'esbuild';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import process from 'node:process';
+
+const root = path.resolve(import.meta.dirname);
+const installDir = path.resolve(root, '../../../.obsidian/plugins/obsidian-vibe-kanban');
+const watch = process.argv[2] === 'watch';
+
+const context = await esbuild.context({
+  entryPoints: [path.join(root, 'src/main.ts')],
+  bundle: true,
+  external: ['obsidian', 'electron', '@codemirror/state', '@codemirror/view'],
+  format: 'cjs',
+  target: 'es2022',
+  logLevel: 'info',
+  sourcemap: 'inline',
+  outfile: path.join(installDir, 'main.js')
+});
+
+await fs.mkdir(installDir, { recursive: true });
+await Promise.all([
+  fs.copyFile(path.join(root, 'manifest.json'), path.join(installDir, 'manifest.json')),
+  fs.copyFile(path.join(root, 'styles.css'), path.join(installDir, 'styles.css'))
+]);
+
+if (watch) {
+  await context.watch();
+  console.log(`Watching Obsidian Vibe Kanban → ${installDir}`);
+} else {
+  await context.rebuild();
+  await context.dispose();
+}

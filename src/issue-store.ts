@@ -1,0 +1,171 @@
+import { App, TFile, normalizePath } from 'obsidian';
+import { asString, asStringList, firstNonEmptyLine, nextOrder, normalizePriority, normalizeStatus, stripWikiSyntax } from './core';
+import { ISSUE_MARKER, ISSUE_PROPERTIES, type AgentKind, type Effort, type IssueData, type IssuePriority, type IssueStatus, type NewIssueInput, type ObsidianVibeKanbanSettings } from './types';
+
+function now(): string {
+  return new Date().toISOString();
+}
+
+function yamlQuote(value: string): string {
+  return JSON.stringify(value);
+}
+
+function yamlList(key: string, values: string[]): string[] {
+  return values.length ? [key + ':', ...values.map((value) => `  - ${yamlQuote(value)}`)] : [`${key}: []`];
+}
+
+function safeFilename(value: string): string {
+  const stem = value
+    .replace(/[\\/:*?"<>|]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 120);
+  return stem || 'Untitled issue';
+}
+
+function propertyValue(frontmatter: Record<string, unknown> | undefined, key: string): unknown {
+  return frontmatter?.[key];
+}
+
+export class IssueStore {
+  constructor(private readonly app: App, private readonly settings: ObsidianVibeKanbanSettings, private readonly persistSettings: () => Promise<void>) {}
+
+  async all(): Promise<IssueData[]> {
+    const files = this.app.vault.getMarkdownFiles();
+    const candidates = files.filter((file) => {
+      const frontmatter = this.app.metadataCache.getFileCache(file)?.frontmatter as Record<string, unknown> | undefined;
+      return asString(propertyValue(frontmatter, ISSUE_PROPERTIES.marker)).toLowerCase() === ISSUE_MARKER;
+    });
+    return Promise.all(candidates.map((file) => this.toIssue(file)));
+  }
+
+  async toIssue(file: TFile): Promise<IssueData> {
+    const frontmatter = this.app.metadataCache.getFileCache(file)?.frontmatter as Record<string, unknown> | undefined;
+    const markdown = await this.app.vault.cachedRead(file);
+    const rawLinks = Object.keys(this.app.metadataCache.resolvedLinks[file.path] ?? {});
+    const tags = asStringList(propertyValue(frontmatter, 'tags')).map((tag) => tag.replace(/^#/, ''));
+    return {
+      path: file.path,
+      basename: file.basename,
+      id: asString(propertyValue(frontmatter, ISSUE_PROPERTIES.id), file.basename),
+      status: normalizeStatus(propertyValue(frontmatter, ISSUE_PROPERTIES.status)),
+      priority: normalizePriority(propertyValue(frontmatter, ISSUE_PROPERTIES.priority)),
+      order: Number(propertyValue(frontmatter, ISSUE_PROPERTIES.order)) || 0,
+      contexts: asStringList(propertyValue(frontmatter, ISSUE_PROPERTIES.contexts)),
+      tags,
+      workspace: asString(propertyValue(frontmatter, ISSUE_PROPERTIES.workspace)),
+      agent: (asString(propertyValue(frontmatter, ISSUE_PROPERTIES.agent), 'claude-code') || 'claude-code') as AgentKind,
+      model: asString(propertyValue(frontmatter, ISSUE_PROPERTIES.model), 'default'),
+      effort: (asString(propertyValue(frontmatter, ISSUE_PROPERTIES.effort), 'high') || 'high') as Effort,
+      parent: asString(propertyValue(frontmatter, ISSUE_PROPERTIES.parent)),
+      related: asStringList(propertyValue(frontmatter, ISSUE_PROPERTIES.related)),
+      excerpt: firstNonEmptyLine(markdown),
+      links: rawLinks,
+      created: asString(propertyValue(frontmatter, ISSUE_PROPERTIES.created)),
+      modified: asString(propertyValue(frontmatter, ISSUE_PROPERTIES.modified))
+    };
+  }
+
+  async create(input: NewIssueInput): Promise<TFile> {
+    await this.ensureFolder(this.settings.issueFolder);
+    const allIssues = await this.all();
+    const id = `${this.settings.idPrefix}-${this.settings.nextIssueNumber}`;
+    this.settings.nextIssueNumber += 1;
+    await this.persistSettings();
+    const file = await this.app.vault.create(
+      await this.uniquePath(this.settings.issueFolder, safeFilename(input.title)),
+      this.renderNewIssue(id, input, nextOrder(allIssues, input.status))
+    );
+    return file;
+  }
+
+  async makeIssue(file: TFile, defaults: Pick<NewIssueInput, 'status' | 'contexts' | 'workspace' | 'agent' | 'model' | 'effort'>): Promise<void> {
+    const cache = this.app.metadataCache.getFileCache(file)?.frontmatter as Record<string, unknown> | undefined;
+    if (asString(cache?.[ISSUE_PROPERTIES.marker]).toLowerCase() === ISSUE_MARKER) return;
+    const allIssues = await this.all();
+    const id = `${this.settings.idPrefix}-${this.settings.nextIssueNumber}`;
+    this.settings.nextIssueNumber += 1;
+    await this.persistSettings();
+    await this.app.fileManager.processFrontMatter(file, (frontmatter) => {
+      frontmatter[ISSUE_PROPERTIES.marker] = ISSUE_MARKER;
+      frontmatter[ISSUE_PROPERTIES.id] = id;
+      frontmatter[ISSUE_PROPERTIES.status] = defaults.status;
+      frontmatter[ISSUE_PROPERTIES.priority] = 'none';
+      frontmatter[ISSUE_PROPERTIES.order] = nextOrder(allIssues, defaults.status);
+      frontmatter[ISSUE_PROPERTIES.contexts] = defaults.contexts;
+      frontmatter[ISSUE_PROPERTIES.workspace] = defaults.workspace;
+      frontmatter[ISSUE_PROPERTIES.agent] = defaults.agent;
+      frontmatter[ISSUE_PROPERTIES.model] = defaults.model;
+      frontmatter[ISSUE_PROPERTIES.effort] = defaults.effort;
+      frontmatter[ISSUE_PROPERTIES.created] ??= now();
+      frontmatter[ISSUE_PROPERTIES.modified] = now();
+    });
+  }
+
+  async update(file: TFile, patch: Partial<Pick<IssueData, 'status' | 'priority' | 'order' | 'contexts' | 'workspace' | 'agent' | 'model' | 'effort' | 'parent' | 'related'>>): Promise<void> {
+    await this.app.fileManager.processFrontMatter(file, (frontmatter) => {
+      for (const [key, value] of Object.entries(patch)) {
+        const property = ISSUE_PROPERTIES[key as keyof typeof ISSUE_PROPERTIES];
+        if (property && value !== undefined) frontmatter[property] = value;
+      }
+      frontmatter[ISSUE_PROPERTIES.modified] = now();
+    });
+  }
+
+  async updateTags(file: TFile, tags: string[]): Promise<void> {
+    await this.app.fileManager.processFrontMatter(file, (frontmatter) => {
+      frontmatter.tags = tags;
+      frontmatter[ISSUE_PROPERTIES.modified] = now();
+    });
+  }
+
+  async move(file: TFile, status: IssueStatus, orderedPaths: string[]): Promise<void> {
+    for (let index = 0; index < orderedPaths.length; index += 1) {
+      const target = this.app.vault.getAbstractFileByPath(orderedPaths[index]);
+      if (!(target instanceof TFile)) continue;
+      await this.update(target, { status: target.path === file.path ? status : undefined, order: (index + 1) * 1000 });
+    }
+  }
+
+  private async ensureFolder(folder: string): Promise<void> {
+    const normalized = normalizePath(folder);
+    if (!(await this.app.vault.adapter.exists(normalized))) await this.app.vault.createFolder(normalized);
+  }
+
+  private async uniquePath(folder: string, title: string): Promise<string> {
+    const normalizedFolder = normalizePath(folder);
+    let suffix = 0;
+    while (true) {
+      const candidate = normalizePath(`${normalizedFolder}/${title}${suffix ? ` ${suffix + 1}` : ''}.md`);
+      if (!this.app.vault.getAbstractFileByPath(candidate)) return candidate;
+      suffix += 1;
+    }
+  }
+
+  private renderNewIssue(id: string, input: NewIssueInput, order: number): string {
+    const created = now();
+    const frontmatter = [
+      '---',
+      `${ISSUE_PROPERTIES.marker}: ${ISSUE_MARKER}`,
+      `${ISSUE_PROPERTIES.id}: ${yamlQuote(id)}`,
+      `${ISSUE_PROPERTIES.status}: ${input.status}`,
+      `${ISSUE_PROPERTIES.priority}: ${input.priority}`,
+      `${ISSUE_PROPERTIES.order}: ${order}`,
+      ...yamlList(ISSUE_PROPERTIES.contexts, input.contexts),
+      ...yamlList('tags', input.tags),
+      `${ISSUE_PROPERTIES.workspace}: ${yamlQuote(input.workspace)}`,
+      `${ISSUE_PROPERTIES.agent}: ${input.agent}`,
+      `${ISSUE_PROPERTIES.model}: ${yamlQuote(input.model)}`,
+      `${ISSUE_PROPERTIES.effort}: ${input.effort}`,
+      input.parent ? `${ISSUE_PROPERTIES.parent}: ${yamlQuote(input.parent)}` : `${ISSUE_PROPERTIES.parent}: ''`,
+      `${ISSUE_PROPERTIES.related}: []`,
+      `${ISSUE_PROPERTIES.created}: ${yamlQuote(created)}`,
+      `${ISSUE_PROPERTIES.modified}: ${yamlQuote(created)}`,
+      '---',
+      '',
+      input.description.trim() || 'Describe the outcome, constraints, and evidence of done here.',
+      ''
+    ];
+    return frontmatter.join('\n');
+  }
+}

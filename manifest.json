@@ -1,0 +1,9 @@
+{
+  "id": "obsidian-vibe-kanban",
+  "name": "Obsidian Vibe Kanban",
+  "version": "0.1.0",
+  "minAppVersion": "1.12.0",
+  "description": "File-first Vibe Kanban-style issue boards made from Markdown notes.",
+  "author": "Zach Yamaoka + Codex",
+  "isDesktopOnly": false
+}
