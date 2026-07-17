@@ -39,6 +39,47 @@ export function normalizeListInput(value: string): string[] {
     .filter(Boolean);
 }
 
+export const PREVIEW_IMAGE_EXTENSIONS = new Set([
+  'png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'avif', 'ico'
+]);
+
+export function normalizeExtension(extension: string): string {
+  return extension.toLowerCase().replace(/^\./, '').trim();
+}
+
+export function isImageExtension(extension: string): boolean {
+  return PREVIEW_IMAGE_EXTENSIONS.has(normalizeExtension(extension));
+}
+
+export interface PreviewCandidate {
+  path: string;
+  extension: string;
+  embedded: boolean;
+  explicit?: boolean;
+}
+
+/**
+ * Choose the single most representative attachment to show on a card, mirroring
+ * Vibe Kanban's "white box" content preview. Priority: an explicit
+ * `vibe-preview` override, then embedded images, then linked images, then
+ * embedded non-note files, then linked non-note files. Notes and Bases never
+ * become a preview — they are the card, not its representative content.
+ */
+export function selectPreviewCandidate(candidates: PreviewCandidate[]): PreviewCandidate | null {
+  const usable = candidates.filter((candidate) => {
+    const extension = normalizeExtension(candidate.extension);
+    return extension !== '' && extension !== 'md' && extension !== 'base';
+  });
+  if (!usable.length) return null;
+  const explicit = usable.find((candidate) => candidate.explicit);
+  if (explicit) return explicit;
+  const images = usable.filter((candidate) => isImageExtension(candidate.extension));
+  return images.find((candidate) => candidate.embedded)
+    ?? images[0]
+    ?? usable.find((candidate) => candidate.embedded)
+    ?? usable[0];
+}
+
 export function stripWikiSyntax(value: string): string {
   return value
     .trim()
@@ -142,4 +183,57 @@ export function firstNonEmptyLine(markdown: string): string {
 export function nextOrder(issues: IssueData[], status: IssueStatus): number {
   const max = issues.filter((issue) => issue.status === status).reduce((current, issue) => Math.max(current, issue.order), 0);
   return max + 1000;
+}
+
+const AGENT_LABELS: Record<string, string> = {
+  'claude-code': 'Claude Code',
+  codex: 'Codex',
+  manual: 'Manual'
+};
+
+export function agentLabel(agent: string): string {
+  return AGENT_LABELS[agent] ?? (agent || 'Manual');
+}
+
+/**
+ * The card-as-contract protocol block. This is the seam that links the board to a
+ * bring-your-own AI session: Vibe Kanban ships no AI, so the note itself carries
+ * the context that tells any agent (a CLI like Claude Code / Codex, or a future
+ * in-app copilot) that it is working a Kanban card and what to write back.
+ */
+export function issueAgentContract(): string {
+  return [
+    'This is a Vibe Kanban card. Its Markdown note is the single source of truth — do not create a parallel task tracker.',
+    'When you work on it:',
+    '- Move it across the board by setting `vibe-status` in the note frontmatter (backlog · todo · in-progress · review · done · cancelled).',
+    '- If `vibe-description` is blank, write one short line summarising the outcome.',
+    '- Attach a representative artifact (an image, log, or report) and reference it as `vibe-preview` so the card shows a white-box preview.',
+    '- Keep the note body updated with progress and evidence of done.'
+  ].join('\n');
+}
+
+/**
+ * A copy-paste-ready brief for a bring-your-own agent. Fully deterministic so it
+ * can be unit-tested and shown verbatim in the AI side panel: the human sees
+ * exactly the context the agent receives.
+ */
+export function buildIssuePrompt(issue: IssueData): string {
+  const field = (label: string, value: string): string => `- ${label}: ${value}`;
+  return [
+    `# ${issue.id}: ${issue.basename}`,
+    '',
+    issue.description || issue.excerpt || 'Open the issue note for the full brief.',
+    '',
+    '## Card',
+    field('Status', issue.status),
+    field('Priority', issue.priority),
+    field('Working directory', issue.workspace || 'not set'),
+    field('Agent · model · effort', `${agentLabel(issue.agent)} · ${issue.model} · ${issue.effort}`),
+    field('Context notes', issue.contexts.length ? issue.contexts.join(', ') : 'none recorded'),
+    '',
+    '## Protocol',
+    issueAgentContract(),
+    '',
+    `Issue note: [[${issue.basename}]]`
+  ].join('\n');
 }

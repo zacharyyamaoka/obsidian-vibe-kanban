@@ -1,7 +1,7 @@
 import { App, Modal, Notice, TFile } from 'obsidian';
 import { normalizeListInput } from './core';
 import type ObsidianVibeKanbanPlugin from './main';
-import type { AgentKind, Effort, IssuePriority, IssueStatus, NewIssueInput } from './types';
+import type { AgentKind, Effort, IssuePriority, IssueStatus, NewBoardInput, NewIssueInput } from './types';
 
 type IssueDefaults = Omit<NewIssueInput, 'title' | 'description' | 'parent'>;
 
@@ -176,6 +176,76 @@ export class NewIssueModal extends Modal {
       new Notice('Could not create the issue. Check the developer console for details.');
       button.disabled = false;
       button.setText('Create issue');
+    }
+  }
+
+  onClose(): void {
+    this.contentEl.empty();
+  }
+}
+
+/** A deliberately small setup flow: the board is a .base and the cards are Markdown notes. */
+export class NewBoardModal extends Modal {
+  constructor(
+    app: App,
+    private readonly defaults: NewBoardInput,
+    private readonly onCreate: (input: NewBoardInput) => Promise<void>
+  ) {
+    super(app);
+  }
+
+  onOpen(): void {
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.addClass('ovk-modal', 'ovk-new-board-modal');
+    this.setTitle('Create Vibe Kanban board');
+
+    contentEl.createEl('p', {
+      cls: 'ovk-modal-intro',
+      text: 'Creates an ordinary Obsidian Base and a folder of Markdown cards, then opens the board in a separate window.'
+    });
+
+    const name = labelledInput(contentEl, 'Board name', this.defaults.name, 'Website launch');
+    const location = labelledInput(contentEl, 'Board folder', this.defaults.boardFolder, 'Projects/Website launch');
+    const cards = labelledInput(contentEl, 'Cards folder', this.defaults.cardFolder, 'Projects/Website launch/Kanban cards');
+    contentEl.createEl('p', {
+      cls: 'ovk-modal-hint',
+      text: 'Folders are vault-relative. Cards stay readable and editable even if this plugin is disabled.'
+    });
+
+    const actions = contentEl.createDiv({ cls: 'ovk-modal-actions' });
+    const cancel = actions.createEl('button', { text: 'Cancel', cls: 'mod-muted' });
+    cancel.type = 'button';
+    cancel.onclick = () => this.close();
+    const create = actions.createEl('button', { text: 'Create board', cls: 'mod-cta' });
+    create.type = 'button';
+    create.onclick = () => void this.submit({
+      name: name.value.trim(),
+      boardFolder: location.value.trim(),
+      cardFolder: cards.value.trim()
+    }, create);
+    window.setTimeout(() => name.focus(), 0);
+  }
+
+  private async submit(input: NewBoardInput, button: HTMLButtonElement): Promise<void> {
+    if (!input.name) {
+      new Notice('A board needs a name.');
+      return;
+    }
+    if (!input.cardFolder) {
+      new Notice('Choose a folder for the Markdown cards.');
+      return;
+    }
+    button.disabled = true;
+    button.setText('Creating…');
+    try {
+      await this.onCreate(input);
+      this.close();
+    } catch (error) {
+      console.error('Obsidian Vibe Kanban could not create a board', error);
+      new Notice(error instanceof Error ? error.message : 'Could not create the board. Check the developer console for details.');
+      button.disabled = false;
+      button.setText('Create board');
     }
   }
 

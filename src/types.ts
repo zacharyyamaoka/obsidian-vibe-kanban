@@ -13,6 +13,8 @@ export const ISSUE_PROPERTIES = {
   effort: 'vibe-effort',
   parent: 'vibe-parent',
   related: 'vibe-related',
+  description: 'vibe-description',
+  preview: 'vibe-preview',
   created: 'date created',
   modified: 'date modified'
 } as const;
@@ -28,6 +30,23 @@ export type IssueStatus =
 export type IssuePriority = 'none' | 'urgent' | 'high' | 'medium' | 'low';
 export type AgentKind = 'claude-code' | 'codex' | 'manual';
 export type Effort = 'low' | 'medium' | 'high' | 'max';
+
+/**
+ * Where a card note opens:
+ * - `same`   → the current leaf (replaces the board; the back arrow returns to it).
+ * - `window` → a separate desktop window (pop-out), falling back to a tab on mobile.
+ * - `split`  → a split pane beside the current leaf.
+ */
+export type OpenTarget = 'same' | 'window' | 'split';
+
+/**
+ * The single representative attachment shown on a card ("white box" preview).
+ * `image` renders a thumbnail from a vault resource URL; `file` renders a
+ * labelled chip for a non-image, non-note attachment (a log, JSON, PDF, …).
+ */
+export type IssuePreview =
+  | { kind: 'image'; src: string; label: string; path: string }
+  | { kind: 'file'; extension: string; label: string; path: string };
 
 export interface StatusDefinition {
   id: IssueStatus;
@@ -70,7 +89,9 @@ export interface IssueData {
   effort: Effort;
   parent: string;
   related: string[];
+  description: string;
   excerpt: string;
+  preview: IssuePreview | null;
   links: string[];
   created: string;
   modified: string;
@@ -90,6 +111,12 @@ export interface NewIssueInput {
   parent?: string;
 }
 
+export interface NewBoardInput {
+  name: string;
+  boardFolder: string;
+  cardFolder: string;
+}
+
 export interface ObsidianVibeKanbanSettings {
   issueFolder: string;
   idPrefix: string;
@@ -98,6 +125,6 @@ export interface ObsidianVibeKanbanSettings {
   defaultAgent: AgentKind;
   defaultModel: string;
   defaultEffort: Effort;
-  openNewNotesToSide: boolean;
+  openNewCardInNewWindow: boolean;
   knownWorkspaces: string[];
 }

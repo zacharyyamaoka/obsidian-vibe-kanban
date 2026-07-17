@@ -8,7 +8,8 @@ import {
   TFile,
   setIcon
 } from 'obsidian';
-import { stripWikiSyntax } from './core';
+import { agentLabel, stripWikiSyntax } from './core';
+import { folderFromInFolderFilter } from './board-template';
 import type ObsidianVibeKanbanPlugin from './main';
 import {
   ISSUE_MARKER,
@@ -29,6 +30,17 @@ type Column = {
   label: string;
   color: string;
 };
+
+function fileIconFor(extension: string): string {
+  const ext = extension.toLowerCase();
+  if (['json', 'yaml', 'yml', 'toml'].includes(ext)) return 'braces';
+  if (['js', 'ts', 'tsx', 'jsx', 'py', 'rs', 'go', 'c', 'cpp', 'h', 'sh', 'html', 'css'].includes(ext)) return 'file-code';
+  if (['csv', 'tsv', 'xlsx'].includes(ext)) return 'table';
+  if (['zip', 'tar', 'gz', 'tgz'].includes(ext)) return 'file-archive';
+  if (['mp4', 'mov', 'webm', 'gif'].includes(ext)) return 'file-video';
+  if (['log', 'txt', 'md', 'pdf'].includes(ext)) return 'file-text';
+  return 'file';
+}
 
 function makeButton(parent: HTMLElement, text: string, cls: string, onClick: () => void): HTMLButtonElement {
   const button = parent.createEl('button', { text, cls });
@@ -108,30 +120,36 @@ export class VibeKanbanBasesView extends BasesView {
     const setStyle = (element: HTMLElement, property: string, value: string): void => {
       if (element.style.getPropertyValue(property) !== value) element.style.setProperty(property, value);
     };
+    const clearStyle = (element: HTMLElement, property: string): void => {
+      if (element.style.getPropertyValue(property)) element.style.removeProperty(property);
+    };
     const apply = () => {
       const baseView = this.root.parentElement as HTMLElement | null;
       const embed = this.root.closest('.internal-embed') as HTMLElement | null;
-      const parentWidth = embed?.clientWidth ?? baseView?.clientWidth ?? this.root.clientWidth;
-      const availableWidth = viewContent.clientWidth;
-      if (!parentWidth || !availableWidth) return;
-      const width = Math.max(parentWidth, Math.min(1540, availableWidth - 36));
-      const offset = Math.max(0, (width - parentWidth) / 2);
+      const leaf = this.root.closest('.workspace-leaf-content') as HTMLElement | null;
+      const availableWidth = Math.min(viewContent.clientWidth, leaf?.clientWidth ?? viewContent.clientWidth);
+      if (!availableWidth) return;
       if (embed && baseView) {
-        setStyle(embed, 'width', `${width}px`);
-        setStyle(embed, 'max-width', 'none');
-        setStyle(embed, 'margin-left', `-${offset}px`);
+        // `.cm-content > *` owns margins in Live Preview, so a negative margin
+        // gets overridden. Keep its native-width host as the anchor and center
+        // our own expanded renderer with relative positioning instead.
+        clearStyle(embed, 'width');
+        clearStyle(embed, 'max-width');
+        clearStyle(embed, 'margin-left');
         setStyle(embed, 'overflow', 'visible');
-        setStyle(baseView, 'width', '100%');
-        setStyle(baseView, 'max-width', 'none');
+        clearStyle(baseView, 'width');
+        clearStyle(baseView, 'max-width');
         setStyle(baseView, 'overflow', 'visible');
-        setStyle(this.root, 'width', '100%');
+        this.root.addClass('ovk-wide-embed');
+        setStyle(this.root, 'width', `${Math.min(1540, Math.max(1, availableWidth - 36))}px`);
         setStyle(this.root, 'max-width', 'none');
-        setStyle(this.root, 'margin-left', '0px');
+        clearStyle(this.root, 'margin-left');
         return;
       }
-      setStyle(this.root, 'width', `${width}px`);
-      setStyle(this.root, 'max-width', 'none');
-      setStyle(this.root, 'margin-left', `-${offset}px`);
+      this.root.removeClass('ovk-wide-embed');
+      clearStyle(this.root, 'width');
+      clearStyle(this.root, 'max-width');
+      clearStyle(this.root, 'margin-left');
     };
     apply();
     if (this.resizeObserver) return;
@@ -255,14 +273,16 @@ export class VibeKanbanBasesView extends BasesView {
       this.dragged = null;
       card.removeClass('is-dragging');
     };
+    // Plain click opens the card in the same window so the back arrow returns to
+    // the board; Ctrl/Cmd-click opens it in a separate window instead.
     card.onclick = (event) => {
       if (this.dragged) return;
-      void this.plugin.app.workspace.openLinkText(entry.file.path, '', Keymap.isModEvent(event));
+      void this.plugin.openIssue(entry.file, Keymap.isModEvent(event) ? 'window' : 'same');
     };
     card.onkeydown = (event) => {
       if (event.key !== 'Enter') return;
       event.preventDefault();
-      void this.plugin.app.workspace.openLinkText(entry.file.path, '', false);
+      void this.plugin.openIssue(entry.file, 'same');
     };
 
     const top = card.createDiv({ cls: 'ovk-card-top' });
@@ -270,7 +290,9 @@ export class VibeKanbanBasesView extends BasesView {
     marker.setAttr('aria-label', issue.priority === 'none' ? 'No priority' : `${issue.priority} priority`);
     top.createSpan({ cls: 'ovk-issue-id', text: issue.id });
     card.createDiv({ cls: 'ovk-card-title', text: issue.basename });
-    if (issue.excerpt && issue.excerpt !== issue.basename) card.createDiv({ cls: 'ovk-card-excerpt', text: issue.excerpt });
+    const description = issue.description || issue.excerpt;
+    if (description && description !== issue.basename) card.createDiv({ cls: 'ovk-card-excerpt', text: description });
+    this.renderCardPreview(card, issue);
 
     const tags = [...issue.tags, ...issue.contexts.map(stripWikiSyntax).filter(Boolean)].slice(0, 3);
     if (tags.length) {
@@ -278,8 +300,41 @@ export class VibeKanbanBasesView extends BasesView {
       for (const tag of tags) tagList.createSpan({ cls: 'ovk-tag', text: tag });
     }
     const footer = card.createDiv({ cls: 'ovk-card-footer' });
-    footer.createSpan({ text: issue.agent === 'claude-code' ? 'Claude Code' : issue.agent === 'codex' ? 'Codex' : 'Manual' });
-    footer.createSpan({ text: issue.effort });
+    const meta = footer.createDiv({ cls: 'ovk-card-meta' });
+    meta.createSpan({ text: agentLabel(issue.agent) });
+    meta.createSpan({ text: issue.effort });
+    const aiButton = footer.createEl('button', {
+      cls: 'ovk-card-ai',
+      attr: { 'aria-label': 'Open AI session', title: 'Open AI session' }
+    });
+    aiButton.type = 'button';
+    aiButton.draggable = false;
+    setIcon(aiButton, 'bot');
+    aiButton.onclick = (event) => {
+      event.stopPropagation();
+      void this.plugin.openAiSession(entry.file);
+    };
+  }
+
+  /**
+   * Render the card's representative content: an image thumbnail (the "white
+   * box" preview) or a labelled file chip. Kept compact so cards stay scannable.
+   */
+  private renderCardPreview(card: HTMLElement, issue: IssueData): void {
+    const preview = issue.preview;
+    if (!preview) return;
+    if (preview.kind === 'image') {
+      const figure = card.createDiv({ cls: 'ovk-card-preview' });
+      const img = figure.createEl('img', {
+        attr: { src: preview.src, alt: preview.label, loading: 'lazy', draggable: 'false' }
+      });
+      // A moved or deleted attachment should collapse quietly, not leave a broken frame.
+      img.onerror = () => figure.remove();
+      return;
+    }
+    const chip = card.createDiv({ cls: 'ovk-card-file', attr: { title: preview.label } });
+    setIcon(chip.createSpan({ cls: 'ovk-card-file-icon' }), fileIconFor(preview.extension));
+    chip.createSpan({ cls: 'ovk-card-file-name', text: preview.label });
   }
 
   private async moveIssue(
@@ -351,6 +406,8 @@ export class VibeKanbanBasesView extends BasesView {
       frontmatter[ISSUE_PROPERTIES.priority] ??= 'none';
       if (orderKey) frontmatter[orderKey] = nextOrder;
       if (contextKey && contexts.length) frontmatter[contextKey] = contexts;
+      frontmatter[ISSUE_PROPERTIES.description] ??= '';
+      frontmatter[ISSUE_PROPERTIES.preview] ??= '';
       frontmatter[ISSUE_PROPERTIES.workspace] ??= this.plugin.settings.defaultWorkspace;
       frontmatter[ISSUE_PROPERTIES.agent] ??= this.plugin.settings.defaultAgent;
       frontmatter[ISSUE_PROPERTIES.model] ??= this.plugin.settings.defaultModel;

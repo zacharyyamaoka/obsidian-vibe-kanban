@@ -1,10 +1,17 @@
-import { MarkdownView, Notice, Plugin, TFile } from 'obsidian';
+import { MarkdownView, Notice, Platform, Plugin, TFile, TFolder, WorkspaceLeaf, normalizePath, setIcon } from 'obsidian';
+import { VIBE_KANBAN_AI_VIEW_TYPE, VibeKanbanAiView } from './ai-view';
 import { VIBE_KANBAN_BASE_VIEW_TYPE, VibeKanbanBasesView } from './bases-board';
+import { inlineBoardEmbed, joinVaultPath, parentFolder, renderVibeKanbanBase, safeBoardName } from './board-template';
 import { asString } from './core';
 import { IssueStore } from './issue-store';
-import { NewIssueModal } from './modals';
+import { NewBoardModal, NewIssueModal } from './modals';
 import { DEFAULT_SETTINGS, ObsidianVibeKanbanSettingTab } from './settings';
-import { ISSUE_MARKER, ISSUE_PROPERTIES, STATUS_DEFINITIONS, type BoardFilter, type NewIssueInput, type ObsidianVibeKanbanSettings } from './types';
+import { ISSUE_MARKER, ISSUE_PROPERTIES, STATUS_DEFINITIONS, type BoardFilter, type NewBoardInput, type NewIssueInput, type ObsidianVibeKanbanSettings } from './types';
+
+type InlineBoard = {
+  file: TFile;
+  created: boolean;
+};
 
 export default class ObsidianVibeKanbanPlugin extends Plugin {
   settings: ObsidianVibeKanbanSettings = { ...DEFAULT_SETTINGS };
@@ -56,11 +63,42 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
         }
       ]
     });
+    this.registerView(VIBE_KANBAN_AI_VIEW_TYPE, (leaf) => new VibeKanbanAiView(leaf, this));
     this.registerMarkdownPostProcessor((el, context) => this.renderIssueNoteChrome(el, context.sourcePath));
     this.addCommand({
       id: 'new-issue',
       name: 'Create standalone Vibe Kanban issue',
       callback: () => this.openNewIssueModal({ scope: 'all' })
+    });
+    this.addCommand({
+      id: 'open-ai-session',
+      name: 'Open AI session for the active issue',
+      checkCallback: (checking) => {
+        const file = this.app.workspace.getActiveFile();
+        if (!file || !this.isIssueFile(file)) return false;
+        if (!checking) void this.openAiSession(file);
+        return true;
+      }
+    });
+    this.addCommand({
+      id: 'create-new-board',
+      name: 'Create new board…',
+      callback: () => this.openNewBoardModal()
+    });
+    this.addCommand({
+      id: 'insert-board-in-current-note',
+      name: 'Insert board in current note',
+      editorCheckCallback: (checking, editor, context) => {
+        const file = context.file;
+        if (!file || file.extension !== 'md') return false;
+        if (!checking) {
+          void this.insertBoardInCurrentNote(editor, file).catch((error: unknown) => {
+            console.error('Obsidian Vibe Kanban could not insert a board', error);
+            new Notice(error instanceof Error ? error.message : 'Could not insert the board. Check the developer console for details.');
+          });
+        }
+        return true;
+      }
     });
     this.addCommand({
       id: 'make-active-note-an-issue',
@@ -98,6 +136,30 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     await this.app.workspace.revealLeaf(leaf);
   }
 
+  /**
+   * The seam that links a card to its AI session. Reuses one right-sidebar dock
+   * so a single button anywhere (card, note chrome, command) reveals the agent
+   * context for that card — the "seamless switch" USP — without launching or
+   * bundling any AI. The panel itself is bring-your-own.
+   */
+  async openAiSession(file: TFile): Promise<void> {
+    const existing = this.app.workspace.getLeavesOfType(VIBE_KANBAN_AI_VIEW_TYPE);
+    const leaf: WorkspaceLeaf | null = existing[0] ?? this.app.workspace.getRightLeaf(false);
+    if (!leaf) {
+      new Notice('Could not open the Vibe Kanban AI side panel.');
+      return;
+    }
+    await leaf.setViewState({ type: VIBE_KANBAN_AI_VIEW_TYPE, active: true, state: { path: file.path } });
+    if (leaf.view instanceof VibeKanbanAiView) await leaf.view.showIssue(file);
+    await this.app.workspace.revealLeaf(leaf);
+  }
+
+  isIssueFile(file: TFile): boolean {
+    if (file.extension !== 'md') return false;
+    const frontmatter = this.app.metadataCache.getFileCache(file)?.frontmatter as Record<string, unknown> | undefined;
+    return asString(frontmatter?.[ISSUE_PROPERTIES.marker]).toLowerCase() === ISSUE_MARKER;
+  }
+
   async createIssue(input: NewIssueInput): Promise<TFile> {
     const file = await this.store.create(input);
     await this.openIssue(file);
@@ -117,6 +179,121 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
 
   private openNewIssueModal(filter: BoardFilter, sourcePath = ''): void {
     new NewIssueModal(this, this.defaultsFor(filter, sourcePath), () => undefined).open();
+  }
+
+  private openNewBoardModal(): void {
+    const activeFile = this.app.workspace.getActiveFile();
+    const boardFolder = activeFile ? parentFolder(activeFile.path) : '';
+    const defaultName = activeFile?.extension === 'md'
+      ? `${activeFile.basename} board`
+      : 'Vibe Kanban board';
+    new NewBoardModal(this.app, {
+      name: defaultName,
+      boardFolder,
+      cardFolder: joinVaultPath(boardFolder, 'Kanban cards')
+    }, (input) => this.createNewBoard(input, activeFile?.extension === 'md' ? activeFile.path : undefined)).open();
+  }
+
+  private async createNewBoard(input: NewBoardInput, contextFile?: string): Promise<void> {
+    const boardName = safeBoardName(input.name);
+    const boardFolder = this.normalizeVaultFolder(input.boardFolder, 'Board folder');
+    const cardFolder = this.normalizeVaultFolder(input.cardFolder, 'Cards folder');
+    if (!cardFolder) throw new Error('Choose a folder for the Markdown cards.');
+
+    const basePath = joinVaultPath(boardFolder, `${boardName}.base`);
+    const existing = this.app.vault.getAbstractFileByPath(basePath);
+    if (existing) throw new Error(`A file already exists at ${basePath}. Choose a different board name or folder.`);
+
+    await this.ensureVaultFolder(boardFolder);
+    await this.ensureVaultFolder(cardFolder);
+    const baseFile = await this.app.vault.create(basePath, renderVibeKanbanBase({
+      issueFolder: cardFolder,
+      contextFile
+    }));
+    const destination = this.newBoardLeaf();
+    await destination.leaf.openFile(baseFile);
+    if (!destination.isPopout) {
+      await this.app.workspace.revealLeaf(destination.leaf);
+      new Notice(`Created ${baseFile.basename}. Opened in a new tab because this device cannot create a separate window.`);
+      return;
+    }
+    new Notice(`Created ${baseFile.basename} in a new window.`);
+  }
+
+  private async insertBoardInCurrentNote(editor: import('obsidian').Editor, hostFile: TFile): Promise<void> {
+    const board = await this.getOrCreateInlineBoard(hostFile);
+    const linktext = this.app.metadataCache.fileToLinktext(board.file, hostFile.path, true);
+    const embed = inlineBoardEmbed(linktext);
+    if (editor.getValue().includes(embed)) {
+      new Notice('This note already embeds its Vibe Kanban board.');
+      return;
+    }
+
+    const cursor = editor.getCursor();
+    const line = editor.getLine(cursor.line);
+    const prefix = line.trim() ? '\n\n' : '';
+    editor.replaceRange(`${prefix}${embed}\n`, cursor);
+    new Notice(board.created
+      ? 'Created a project-local board. New cards will link to this note automatically.'
+      : 'Inserted the project-local board. New cards will link to this note automatically.');
+  }
+
+  private async getOrCreateInlineBoard(hostFile: TFile): Promise<InlineBoard> {
+    const hostFolder = parentFolder(hostFile.path);
+    const candidates = ['Kanban cards', 'Vibe Kanban cards', 'Vibe Kanban cards 2', 'Vibe Kanban cards 3'];
+    for (const name of candidates) {
+      const basePath = joinVaultPath(hostFolder, `${name}.base`);
+      const existing = this.app.vault.getAbstractFileByPath(basePath);
+      if (existing instanceof TFile && existing.extension === 'base' && await this.isVibeKanbanBase(existing)) {
+        return { file: existing, created: false };
+      }
+      if (existing) continue;
+
+      const cardFolder = joinVaultPath(hostFolder, name);
+      await this.ensureVaultFolder(cardFolder);
+      const file = await this.app.vault.create(basePath, renderVibeKanbanBase({ issueFolder: cardFolder }));
+      return { file, created: true };
+    }
+    throw new Error('Could not find a safe name for this folder’s Vibe Kanban Base. Rename one of the existing Kanban cards.base files and try again.');
+  }
+
+  private async isVibeKanbanBase(file: TFile): Promise<boolean> {
+    return (await this.app.vault.cachedRead(file)).includes('type: obsidian-vibe-kanban');
+  }
+
+  private normalizeVaultFolder(value: string, label: string): string {
+    const trimmed = value.trim().replace(/^\/+|\/+$/g, '');
+    if (!trimmed || trimmed === '.') return '';
+    const normalized = normalizePath(trimmed);
+    if (!normalized || normalized === '.' || normalized.split('/').some((segment) => segment === '..')) {
+      throw new Error(`${label} must be a vault-relative path.`);
+    }
+    return normalized;
+  }
+
+  private async ensureVaultFolder(folder: string): Promise<void> {
+    if (!folder) return;
+    const parts = folder.split('/').filter(Boolean);
+    let current = '';
+    for (const part of parts) {
+      current = current ? `${current}/${part}` : part;
+      const existing = this.app.vault.getAbstractFileByPath(current);
+      if (!existing) {
+        await this.app.vault.createFolder(current);
+        continue;
+      }
+      if (!(existing instanceof TFolder)) throw new Error(`${current} is a file, not a folder.`);
+    }
+  }
+
+  private newBoardLeaf(): { leaf: import('obsidian').WorkspaceLeaf; isPopout: boolean } {
+    if (!Platform.isDesktopApp) return { leaf: this.app.workspace.getLeaf('tab'), isPopout: false };
+    try {
+      return { leaf: this.app.workspace.openPopoutLeaf(), isPopout: true };
+    } catch (error) {
+      console.warn('Obsidian could not open a Vibe Kanban pop-out window; falling back to a tab.', error);
+      return { leaf: this.app.workspace.getLeaf('tab'), isPopout: false };
+    }
   }
 
   private defaultsFor(filter: BoardFilter, sourcePath = ''): Omit<NewIssueInput, 'title' | 'description' | 'parent'> {
@@ -167,13 +344,19 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     const effort = asString(frontmatter?.[ISSUE_PROPERTIES.effort]);
     if (effort) metadata.createSpan({ cls: 'ovk-note-chip', text: effort });
 
-    const sourceButton = chrome.createEl('button', { cls: 'ovk-note-source', text: 'View source' });
+    const controls = chrome.createDiv({ cls: 'ovk-note-actions' });
+    const aiButton = controls.createEl('button', { cls: 'ovk-note-ai' });
+    aiButton.type = 'button';
+    setIcon(aiButton.createSpan({ cls: 'ovk-note-ai-icon' }), 'bot');
+    aiButton.createSpan({ text: 'AI session' });
+    aiButton.onclick = () => void this.openAiSession(file);
+    const sourceButton = controls.createEl('button', { cls: 'ovk-note-source', text: 'View source' });
     sourceButton.type = 'button';
-    sourceButton.onclick = () => void this.openIssueInSource(file);
+    sourceButton.onclick = () => void this.openInSource(file);
     el.prepend(chrome);
   }
 
-  private async openIssueInSource(file: TFile): Promise<void> {
+  async openInSource(file: TFile): Promise<void> {
     const active = this.app.workspace.getActiveViewOfType(MarkdownView);
     if (active?.file?.path === file.path) {
       if (active.getMode() !== 'source') this.toggleMarkdownMode();

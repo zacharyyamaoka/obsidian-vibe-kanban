@@ -16,6 +16,14 @@
   margin: 1em 0;
 }
 
+/* Center the expanded inline board around Obsidian's readable-width anchor.
+   This survives Live Preview's !important margin reset on embedded blocks. */
+.ovk-bases-root.ovk-wide-embed {
+  position: relative;
+  left: 50%;
+  transform: translateX(-50%);
+}
+
 .ovk-bases-root .ovk-board {
   min-height: 500px;
   height: min(74vh, 760px);
@@ -45,6 +53,7 @@
 
 .markdown-reading-view .internal-embed:has(.ovk-bases-root),
 .markdown-reading-view .el-embed-block:has(.ovk-bases-root),
+.markdown-reading-view .bases-view:has(.ovk-bases-root),
 .markdown-source-view .internal-embed:has(.ovk-bases-root),
 .markdown-source-view .bases-view:has(.ovk-bases-root) {
   overflow: visible;
@@ -451,6 +460,55 @@
   -webkit-line-clamp: 2;
 }
 
+/* Content preview — the representative "white box" thumbnail of the work. */
+.ovk-card-preview {
+  overflow: hidden;
+  margin-top: 9px;
+  border: 1px solid var(--ovk-border);
+  border-radius: 7px;
+  background: var(--ovk-subtle);
+  aspect-ratio: 16 / 9;
+}
+
+.ovk-card-preview img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+/* Content preview — a non-image attachment (log, JSON, PDF, …) as a file chip. */
+.ovk-card-file {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  overflow: hidden;
+  margin-top: 9px;
+  padding: 7px 9px;
+  border: 1px solid var(--ovk-border);
+  border-radius: 7px;
+  color: var(--text-muted);
+  background: color-mix(in srgb, var(--background-secondary) 55%, var(--background-primary));
+}
+
+.ovk-card-file-icon {
+  display: inline-flex;
+  flex: 0 0 auto;
+  color: var(--ovk-faint);
+}
+
+.ovk-card-file-icon svg {
+  width: 15px;
+  height: 15px;
+}
+
+.ovk-card-file-name {
+  overflow: hidden;
+  font-size: var(--font-ui-smaller);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .ovk-card-tags {
   flex-wrap: wrap;
   gap: 4px;
@@ -577,6 +635,13 @@
   color: var(--ovk-muted);
 }
 
+.ovk-modal-hint {
+  margin: 2px 0 0;
+  color: var(--ovk-faint);
+  font-size: var(--font-ui-smaller);
+  line-height: 1.45;
+}
+
 .ovk-form-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -699,9 +764,18 @@
   white-space: nowrap;
 }
 
-.ovk-note-source {
-  min-height: 28px;
+.ovk-note-actions {
+  display: flex;
+  gap: 6px;
   margin-left: auto;
+}
+
+.ovk-note-ai,
+.ovk-note-source {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
   padding: 0 8px;
   border: 1px solid var(--ovk-border);
   border-radius: 6px;
@@ -710,6 +784,24 @@
   font-size: var(--font-ui-smaller);
   cursor: var(--cursor);
   white-space: nowrap;
+}
+
+.ovk-note-ai {
+  color: var(--interactive-accent);
+  border-color: color-mix(in srgb, var(--interactive-accent) 42%, var(--ovk-border));
+}
+
+.ovk-note-ai-icon {
+  display: inline-flex;
+}
+
+.ovk-note-ai-icon svg {
+  width: 15px;
+  height: 15px;
+}
+
+.ovk-note-ai:hover {
+  background: color-mix(in srgb, var(--interactive-accent) 12%, var(--background-primary));
 }
 
 .ovk-note-source:hover {
@@ -767,7 +859,269 @@
     flex-wrap: wrap;
   }
 
-  .ovk-note-source {
+  .ovk-note-actions {
     margin-left: 0;
   }
+}
+
+/* ── Card footer + per-card AI button ─────────────────────────────────────── */
+.ovk-card-meta {
+  display: flex;
+  gap: 8px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.ovk-card-ai {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  color: var(--ovk-muted);
+  background: transparent;
+  cursor: var(--cursor);
+}
+
+.ovk-card-ai svg {
+  width: 15px;
+  height: 15px;
+}
+
+.ovk-card-ai:hover {
+  color: var(--interactive-accent);
+  border-color: color-mix(in srgb, var(--interactive-accent) 42%, var(--ovk-border));
+  background: color-mix(in srgb, var(--interactive-accent) 12%, transparent);
+}
+
+/* ── Right-sidebar AI session dock ────────────────────────────────────────── */
+.ovk-ai {
+  --ovk-border: var(--background-modifier-border);
+  --ovk-muted: var(--text-muted);
+  --ovk-faint: var(--text-faint);
+  --ovk-hover: var(--background-modifier-hover);
+  padding: 0;
+  font-family: var(--font-interface);
+  font-size: var(--font-ui-small);
+  color: var(--text-normal);
+}
+
+.ovk-ai-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 14px 14px 20px;
+}
+
+.ovk-ai-header {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ovk-ai-eyebrow {
+  color: var(--ovk-faint);
+  font-size: var(--font-ui-smaller);
+  letter-spacing: 0.02em;
+}
+
+.ovk-ai-title {
+  margin: 0;
+  color: var(--text-normal);
+  font-size: var(--font-ui-medium);
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.ovk-ai-context {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ovk-ai-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 2px 7px;
+  border-radius: 5px;
+  color: var(--ovk-muted);
+  background: var(--background-secondary);
+  font-size: calc(var(--font-ui-smaller) - 1px);
+  white-space: nowrap;
+}
+
+.ovk-ai-chip-mono {
+  overflow: hidden;
+  font-family: var(--font-monospace);
+  text-overflow: ellipsis;
+}
+
+.ovk-ai-chip-icon {
+  display: inline-flex;
+}
+
+.ovk-ai-chip-icon svg {
+  width: 12px;
+  height: 12px;
+}
+
+.ovk-ai-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ovk-ai-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1 1 auto;
+  justify-content: center;
+  min-height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--ovk-border);
+  border-radius: 6px;
+  color: var(--text-normal);
+  background: var(--background-primary);
+  font-size: var(--font-ui-smaller);
+  cursor: var(--cursor);
+}
+
+.ovk-ai-button:hover {
+  background: var(--ovk-hover);
+}
+
+.ovk-ai-button-primary {
+  flex-basis: 100%;
+  color: var(--text-on-accent);
+  background: var(--interactive-accent);
+  border-color: var(--interactive-accent);
+}
+
+.ovk-ai-button-primary:hover {
+  background: var(--interactive-accent-hover);
+}
+
+.ovk-ai-button-icon {
+  display: inline-flex;
+}
+
+.ovk-ai-button-icon svg {
+  width: 15px;
+  height: 15px;
+}
+
+.ovk-ai-section {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.ovk-ai-section-label {
+  color: var(--ovk-muted);
+  font-size: var(--font-ui-smaller);
+  font-weight: 600;
+}
+
+.ovk-ai-status-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.ovk-ai-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--ovk-border);
+  border-radius: 5px;
+  color: var(--ovk-muted);
+  background: var(--background-primary);
+  font-size: calc(var(--font-ui-smaller) - 1px);
+  cursor: var(--cursor);
+}
+
+.ovk-ai-status::before {
+  content: '';
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ovk-status-color, var(--text-faint));
+}
+
+.ovk-ai-status:hover {
+  background: var(--ovk-hover);
+}
+
+.ovk-ai-status.is-active {
+  color: var(--text-normal);
+  border-color: color-mix(in srgb, var(--ovk-status-color, var(--interactive-accent)) 55%, var(--ovk-border));
+  background: color-mix(in srgb, var(--ovk-status-color, var(--interactive-accent)) 12%, var(--background-primary));
+}
+
+.ovk-ai-contract {
+  margin: 0;
+  max-height: 340px;
+  overflow: auto;
+  padding: 10px;
+  border: 1px solid var(--ovk-border);
+  border-radius: 7px;
+  background: var(--background-secondary);
+  color: var(--text-muted);
+  font-family: var(--font-monospace);
+  font-size: calc(var(--font-ui-smaller) - 1px);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.ovk-ai-byoa {
+  padding-top: 12px;
+  border-top: 1px solid var(--ovk-border);
+  color: var(--ovk-faint);
+  font-size: var(--font-ui-smaller);
+  line-height: 1.5;
+}
+
+.ovk-ai-byoa-title {
+  color: var(--ovk-muted);
+  font-weight: 600;
+}
+
+.ovk-ai-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 48px 22px;
+  text-align: center;
+}
+
+.ovk-ai-empty-icon {
+  display: inline-flex;
+  color: var(--ovk-faint);
+}
+
+.ovk-ai-empty-icon svg {
+  width: 26px;
+  height: 26px;
+}
+
+.ovk-ai-empty-title {
+  color: var(--text-normal);
+  font-weight: 600;
+}
+
+.ovk-ai-empty-body {
+  max-width: 260px;
+  color: var(--ovk-muted);
+  font-size: var(--font-ui-smaller);
+  line-height: 1.5;
 }

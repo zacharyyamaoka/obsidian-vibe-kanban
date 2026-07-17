@@ -1,6 +1,6 @@
-import { App, TFile, normalizePath } from 'obsidian';
-import { asString, asStringList, firstNonEmptyLine, nextOrder, normalizePriority, normalizeStatus, stripWikiSyntax } from './core';
-import { ISSUE_MARKER, ISSUE_PROPERTIES, type AgentKind, type Effort, type IssueData, type IssuePriority, type IssueStatus, type NewIssueInput, type ObsidianVibeKanbanSettings } from './types';
+import { type CachedMetadata, App, TFile, normalizePath } from 'obsidian';
+import { asString, asStringList, firstNonEmptyLine, isImageExtension, nextOrder, normalizeExtension, normalizePriority, normalizeStatus, selectPreviewCandidate, stripWikiSyntax, type PreviewCandidate } from './core';
+import { ISSUE_MARKER, ISSUE_PROPERTIES, type AgentKind, type Effort, type IssueData, type IssuePreview, type IssuePriority, type IssueStatus, type NewIssueInput, type ObsidianVibeKanbanSettings } from './types';
 
 function now(): string {
   return new Date().toISOString();
@@ -40,7 +40,8 @@ export class IssueStore {
   }
 
   async toIssue(file: TFile): Promise<IssueData> {
-    const frontmatter = this.app.metadataCache.getFileCache(file)?.frontmatter as Record<string, unknown> | undefined;
+    const cache = this.app.metadataCache.getFileCache(file);
+    const frontmatter = cache?.frontmatter as Record<string, unknown> | undefined;
     const markdown = await this.app.vault.cachedRead(file);
     const rawLinks = Object.keys(this.app.metadataCache.resolvedLinks[file.path] ?? {});
     const tags = asStringList(propertyValue(frontmatter, 'tags')).map((tag) => tag.replace(/^#/, ''));
@@ -59,11 +60,48 @@ export class IssueStore {
       effort: (asString(propertyValue(frontmatter, ISSUE_PROPERTIES.effort), 'high') || 'high') as Effort,
       parent: asString(propertyValue(frontmatter, ISSUE_PROPERTIES.parent)),
       related: asStringList(propertyValue(frontmatter, ISSUE_PROPERTIES.related)),
+      description: asString(propertyValue(frontmatter, ISSUE_PROPERTIES.description)),
       excerpt: firstNonEmptyLine(markdown),
+      preview: this.resolvePreview(file, cache, frontmatter),
       links: rawLinks,
       created: asString(propertyValue(frontmatter, ISSUE_PROPERTIES.created)),
       modified: asString(propertyValue(frontmatter, ISSUE_PROPERTIES.modified))
     };
+  }
+
+  /**
+   * Find the card's representative content. Prefers an explicit `vibe-preview`
+   * override, then the note's embedded/linked images, then any other attached
+   * file (a log, JSON, PDF, …). Returns an image thumbnail source or a labelled
+   * file chip; markdown notes and Bases are never treated as previews.
+   */
+  private resolvePreview(
+    file: TFile,
+    cache: CachedMetadata | null,
+    frontmatter: Record<string, unknown> | undefined
+  ): IssuePreview | null {
+    const candidates: PreviewCandidate[] = [];
+    const push = (rawLink: string | undefined, embedded: boolean, explicit = false): void => {
+      const linkpath = asString(rawLink).split('#')[0].split('|')[0].trim();
+      if (!linkpath) return;
+      const target = this.app.metadataCache.getFirstLinkpathDest(linkpath, file.path);
+      if (!(target instanceof TFile) || target.path === file.path) return;
+      candidates.push({ path: target.path, extension: normalizeExtension(target.extension), embedded, explicit });
+    };
+
+    const override = asString(propertyValue(frontmatter, ISSUE_PROPERTIES.preview));
+    if (override) push(stripWikiSyntax(override), true, true);
+    for (const embed of cache?.embeds ?? []) push(embed.link, true);
+    for (const link of cache?.links ?? []) push(link.link, false);
+
+    const chosen = selectPreviewCandidate(candidates);
+    if (!chosen) return null;
+    const target = this.app.vault.getAbstractFileByPath(chosen.path);
+    if (!(target instanceof TFile)) return null;
+    if (isImageExtension(target.extension)) {
+      return { kind: 'image', src: this.app.vault.getResourcePath(target), label: target.name, path: target.path };
+    }
+    return { kind: 'file', extension: normalizeExtension(target.extension), label: target.name, path: target.path };
   }
 
   async create(input: NewIssueInput): Promise<TFile> {
@@ -159,6 +197,10 @@ export class IssueStore {
       `${ISSUE_PROPERTIES.effort}: ${input.effort}`,
       input.parent ? `${ISSUE_PROPERTIES.parent}: ${yamlQuote(input.parent)}` : `${ISSUE_PROPERTIES.parent}: ''`,
       `${ISSUE_PROPERTIES.related}: []`,
+      // Left blank on purpose: the card falls back to the note body until you or
+      // an agent curates a short `vibe-description`. The full text lives in the body.
+      `${ISSUE_PROPERTIES.description}: ''`,
+      `${ISSUE_PROPERTIES.preview}: ''`,
       `${ISSUE_PROPERTIES.created}: ${yamlQuote(created)}`,
       `${ISSUE_PROPERTIES.modified}: ${yamlQuote(created)}`,
       '---',

@@ -10,7 +10,7 @@ export const DEFAULT_SETTINGS: ObsidianVibeKanbanSettings = {
   defaultAgent: 'claude-code',
   defaultModel: 'default',
   defaultEffort: 'high',
-  openNewNotesToSide: true,
+  openNewCardInNewWindow: false,
   knownWorkspaces: []
 };
 
@@ -95,10 +95,10 @@ export class ObsidianVibeKanbanSettingTab extends PluginSettingTab {
         }));
 
     new Setting(containerEl)
-      .setName('Open new cards to the side')
-      .setDesc('After creating a note-backed issue, open its real Markdown note in a split pane.')
-      .addToggle((toggle) => toggle.setValue(this.plugin.settings.openNewNotesToSide).onChange(async (value) => {
-        this.plugin.settings.openNewNotesToSide = value;
+      .setName('Open new cards in a new window')
+      .setDesc('When you add a card, open its note in a separate window. Off (default) opens it in the same window, so the back arrow returns you to the board. Ctrl/Cmd-clicking a card always opens it in a new window.')
+      .addToggle((toggle) => toggle.setValue(this.plugin.settings.openNewCardInNewWindow).onChange(async (value) => {
+        this.plugin.settings.openNewCardInNewWindow = value;
         await this.plugin.saveSettings();
       }));
   }
