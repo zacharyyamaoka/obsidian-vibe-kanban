@@ -84,6 +84,15 @@ Vibe Kanban's headline job is **managing AI sessions** and letting you **seamles
 
 Starting a session launches a process in the card's workspace (that is the point); resuming never starts a second one. The **engine** stays bring-your-own — the plugin drives your installed CLI rather than embedding a model — but the *link* between a card and its live, resumable session is real: verified end-to-end (start-by-id then resume-by-id round-trips against a real Claude Code session on disk).
 
+## Chat context (`[[` / `@`)
+
+The agent chat borrows obsidian-copilot's side-integrations and Cursor's context UX so adding a note as context is a keystroke, not a detour.
+
+- **`[[` or `@` in the composer** opens a fuzzy **note picker** (recency-first when empty, best-basename-match as you type). `↑`/`↓` move, `Enter`/`Tab` accept, `Esc` dismisses. Accepting inserts a real `[[wikilink]]`.
+- **Context chips.** An accepted note is pinned as a removable chip above the composer. **+ Add context** opens a full fuzzy picker over every note; **Current note** attaches whatever is open in the main pane; the command **Add current note to agent context** does the same (bind a hotkey in **Settings → Hotkeys**).
+- **What the agent gets.** On send, each attached note is handed to the agent by absolute path (so a filesystem-capable CLI reads it from any working directory), announced **once** (a check marks it sent), and any `[[links]]` you type inline in a message count as context too. Notes you `[[`-link when starting a new session are recorded as the card's `vibe-contexts`.
+- **Rendering.** Both your messages and the agent's render as Markdown, so `[[wikilinks]]` are clickable in the panel. Pure logic (trigger detection, ranking, link extraction, context-block assembly) lives in `core.ts`; the picker is `mention-suggest.ts`.
+
 ## Develop and validate
 
 ```bash

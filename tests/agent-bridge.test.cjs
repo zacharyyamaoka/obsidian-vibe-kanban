@@ -74,6 +74,22 @@ test('claudeCommand uses --session-id first, --resume after, no API key flags', 
   assert.ok(!first.join(' ').match(/api[_-]?key/i));
 });
 
+test('claudeCommand defaults to bypass mode (no approval prompt tool)', () => {
+  const cmd = claudeCommand(SID, false, 'high');
+  assert.ok(cmd.includes('--permission-mode=bypassPermissions'), 'default is bypass');
+  assert.ok(!cmd.includes('--permission-prompt-tool=stdio'), 'bypass raises no can_use_tool request');
+  // explicit bypass matches the default
+  assert.deepEqual(claudeCommand(SID, false, 'high', 'bypass'), cmd);
+});
+
+test('claudeCommand supervised mode routes tool permission through stdio', () => {
+  const cmd = claudeCommand(SID, false, 'high', 'supervised');
+  assert.ok(cmd.includes('--permission-prompt-tool=stdio'));
+  assert.ok(cmd.includes('--permission-mode=default'));
+  assert.ok(!cmd.includes('--permission-mode=bypassPermissions'));
+  assert.deepEqual(cmd.slice(-2), ['--session-id', SID]);
+});
+
 test('streaming deltas accumulate into one assistant entry, then a done phase', async () => {
   const events = [];
   const { spawn } = fakeSpawn([

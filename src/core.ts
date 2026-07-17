@@ -171,6 +171,12 @@ export function issueOrderComparator(a: IssueData, b: IssueData): number {
   return a.order - b.order || a.created.localeCompare(b.created) || a.basename.localeCompare(b.basename);
 }
 
+/** The note body with a leading YAML frontmatter block removed, trimmed. Used to
+ *  feed "the note is the prompt" — the whole body becomes the session's first turn. */
+export function stripFrontmatter(markdown: string): string {
+  return markdown.replace(/^﻿?---[\s\S]*?\n---[ \t]*\r?\n?/, '').trim();
+}
+
 export function firstNonEmptyLine(markdown: string): string {
   const withoutFrontmatter = markdown.replace(/^---[\s\S]*?---\s*/, '');
   return withoutFrontmatter
@@ -205,6 +211,27 @@ const PRIORITY_LABELS: Record<string, string> = {
 
 export function priorityLabel(priority: string): string {
   return PRIORITY_LABELS[priority] ?? 'No priority';
+}
+
+/** Lowercase, dash-joined, git-safe slug of arbitrary text. */
+export function slugify(value: string): string {
+  return value
+    .toLowerCase()
+    .normalize('NFKD')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48)
+    .replace(/-+$/, '');
+}
+
+/**
+ * The suggested git branch name for a card's session — `id-title-slug`, e.g.
+ * `ovk-7-new-agent-session`. Pure so the launcher and tests share one rule; the
+ * user can always override it before starting. Empty inputs fall back to `work`.
+ */
+export function defaultBranchName(issue: { id: string; basename: string }): string {
+  const parts = [slugify(issue.id), slugify(issue.basename)].filter(Boolean);
+  return (parts.join('-') || 'work').slice(0, 60).replace(/-+$/, '');
 }
 
 /**
@@ -378,15 +405,20 @@ export function buildContextBlock(entries: ContextEntry[]): string {
  */
 export function buildIssuePrompt(issue: IssueData): string {
   const field = (label: string, value: string): string => `- ${label}: ${value}`;
+  const branch = (issue.branch ?? '').trim();
   return [
     `# ${issue.id}: ${issue.basename}`,
     '',
     issue.description || issue.excerpt || 'Open the issue note for the full brief.',
     '',
+    ...(branch
+      ? [`> **Work on a new git branch.** Before you start, in the working directory create and switch to git branch \`${branch}\` (branch from the current HEAD if it does not exist), so this work stays isolated.`, '']
+      : []),
     '## Card',
     field('Status', issue.status),
     field('Priority', issue.priority),
     field('Working directory', issue.workspace || 'not set'),
+    field('Git branch', branch || 'current branch'),
     field('Agent · model · effort', `${agentLabel(issue.agent)} · ${issue.model} · ${issue.effort}`),
     field('Context notes', issue.contexts.length ? issue.contexts.join(', ') : 'none recorded'),
     '',

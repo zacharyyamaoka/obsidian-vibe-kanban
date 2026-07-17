@@ -1,7 +1,7 @@
 import { ItemView, MarkdownRenderer, Notice, TFile, WorkspaceLeaf, setIcon } from 'obsidian';
 import { ClaudeBridge, subscriptionEnv, type BridgeEvent, type SpawnLike, type TimelineEntry } from './agent-bridge';
 import { isSessionId, newSessionId } from './agent-session';
-import { buildContextBlock, buildIssuePrompt, extractWikiLinks, type ContextEntry, type MentionItem } from './core';
+import { buildContextBlock, buildIssuePrompt, extractWikiLinks, stripFrontmatter, type ContextEntry, type MentionItem } from './core';
 import { ContextPickerModal, MentionSuggest } from './mention-suggest';
 import { formatUsage, toolIcon, toolLabel } from './agent-format';
 import { detectProjectForPath, projectContextLink, type ProjectRef } from './projects';
@@ -160,6 +160,22 @@ export class VibeKanbanAgentView extends ItemView {
     }
     this.issuePath = file.path;
     await this.render();
+  }
+
+  /**
+   * Auto-start a brand-new session using the card note as the prompt — the card's
+   * "Start session" path, where the whole note is the context and there is no chat
+   * box to type into. A card that already has a resumable session is left for the
+   * user to continue (no auto-send), so "Resume" never re-fires the brief.
+   */
+  async kickoff(): Promise<void> {
+    if (!this.issue || this.running || this.primed) return;
+    if (isSessionId(this.issue.session)) return; // resume path — don't auto-send
+    const file = this.plugin.app.vault.getAbstractFileByPath(this.issuePath);
+    const body = file instanceof TFile ? stripFrontmatter(await this.plugin.app.vault.cachedRead(file)) : '';
+    // buildIssuePrompt (card contract) is prepended by onSend on the first turn.
+    this.inputEl.value = body || this.issue.description || this.issue.excerpt || 'Begin working on this card.';
+    await this.onSend();
   }
 
   private async render(): Promise<void> {
@@ -564,6 +580,9 @@ export class VibeKanbanAgentView extends ItemView {
       sessionId,
       hasHistory,
       env: subscriptionEnv(ambientEnv),
+      // Default: bypass mode, so the card's agent runs tools without approval
+      // prompts. Off → supervised, and the panel renders Approve/Deny cards.
+      permissionMode: this.plugin.settings.bypassPermissions ? 'bypass' : 'supervised',
       emit: (event) => this.onBridgeEvent(event)
     });
     return this.bridge;

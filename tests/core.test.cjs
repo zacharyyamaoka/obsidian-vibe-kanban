@@ -29,3 +29,36 @@ test('filters active view and preserves Vibe Kanban status ordering', () => {
 test('strips YAML and Markdown syntax for compact card previews', () => {
   assert.equal(core.firstNonEmptyLine('---\nstatus: todo\n---\n# Ship it\n\nMore text'), 'Ship it');
 });
+
+test('slugify makes git-safe branch fragments', () => {
+  assert.equal(core.slugify('New Agent session workflow!'), 'new-agent-session-workflow');
+  assert.equal(core.slugify('OVK-7'), 'ovk-7');
+  assert.equal(core.slugify('  --Weird__Name--  '), 'weird-name');
+});
+
+test('defaultBranchName combines id + title', () => {
+  assert.equal(core.defaultBranchName({ id: 'OVK-7', basename: 'New Agent session workflow with new kanban card' }),
+    'ovk-7-new-agent-session-workflow-with-new-kanban-card');
+  assert.equal(core.defaultBranchName({ id: '', basename: '' }), 'work');
+});
+
+test('stripFrontmatter removes the YAML block and keeps the body', () => {
+  assert.equal(core.stripFrontmatter('---\nvibe-kanban: issue\nvibe-id: "OVK-7"\n---\n\nOk how do I run this?'),
+    'Ok how do I run this?');
+  assert.equal(core.stripFrontmatter('No frontmatter here'), 'No frontmatter here');
+});
+
+test('buildIssuePrompt injects the new-branch instruction only when a branch is set', () => {
+  const base = {
+    id: 'OVK-7', basename: 'Task', excerpt: 'Do the thing', description: '', tags: [], workspace: '/repo',
+    priority: 'none', status: 'todo', contexts: [], links: [], order: 1000, path: 'Issues/Task.md',
+    agent: 'claude-code', model: 'default', effort: 'high', session: '', branch: '', parent: '', related: [],
+    preview: null, created: '', modified: ''
+  };
+  const noBranch = core.buildIssuePrompt(base);
+  assert.ok(!noBranch.includes('new git branch'));
+  assert.ok(noBranch.includes('Git branch: current branch'));
+  const withBranch = core.buildIssuePrompt({ ...base, branch: 'ovk-7-task' });
+  assert.ok(withBranch.includes('create and switch to git branch `ovk-7-task`'));
+  assert.ok(withBranch.includes('Git branch: ovk-7-task'));
+});

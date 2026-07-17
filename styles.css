@@ -23,16 +23,19 @@
    scroller never clips it. `100%` = the readable column width. */
 :is(.markdown-preview-sizer, .cm-sizer)
   :is(.internal-embed, .cm-embed-block, .bases-embed):has(.ovk-bases-root) {
-  --ovk-breakout: 340px; /* how far past each reading margin the board may reach */
-  --ovk-margin: 28px;    /* min gap kept from the pane/viewport edge */
+  /* Reach effectively the whole pane; the real limit is the --ovk-pane cap below,
+     which bases-board.ts sets to the live editor/reading pane width. Until JS sets
+     it, fall back to the viewport so a first paint is still wide. */
+  --ovk-breakout: 1200px; /* generous reach; the pane cap is what actually bounds it */
+  --ovk-margin: 24px;     /* gap kept from each pane edge so nothing is clipped */
   /* !important: core Bases styles set width/transform on `.bases-embed` with
      higher priority — override them (the wide-tables snippet does the same). */
   position: relative;
   left: 50%;
   transform: translateX(-50%) !important;
-  width: min(calc(100% + 2 * var(--ovk-breakout)), calc(100vw - 2 * var(--ovk-margin))) !important;
+  width: min(calc(100% + 2 * var(--ovk-breakout)), calc(var(--ovk-pane, 100vw) - 2 * var(--ovk-margin))) !important;
   min-width: 100% !important;
-  max-width: min(calc(100% + 2 * var(--ovk-breakout)), calc(100vw - 2 * var(--ovk-margin))) !important;
+  max-width: min(calc(100% + 2 * var(--ovk-breakout)), calc(var(--ovk-pane, 100vw) - 2 * var(--ovk-margin))) !important;
 }
 
 .ovk-bases-root .ovk-board {
@@ -769,6 +772,9 @@
   margin-bottom: 0;
 }
 
+/* Flat, note-like: no box, no fill — the card sits directly on the note
+   background (Zach: "don't have it in yet another rectangular box … minimalist,
+   clean"). Only the individual controls carry any chrome. */
 .ovk-card-render {
   --ovk-border: var(--background-modifier-border);
   --ovk-muted: var(--text-muted);
@@ -776,12 +782,11 @@
   --ovk-hover: var(--background-modifier-hover);
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  margin: 0 0 1.4em;
-  padding: 15px 16px 14px;
-  border: 1px solid var(--ovk-border);
-  border-radius: 12px;
-  background: color-mix(in srgb, var(--background-primary) 90%, var(--background-secondary));
+  gap: 10px;
+  margin: 0 0 1.1em;
+  padding: 0;
+  border: 0;
+  background: transparent;
   font-family: var(--font-interface);
   font-size: var(--font-ui-small);
 }
@@ -795,13 +800,14 @@
 .ovk-render-id {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 3px 8px;
-  border: 1px solid var(--ovk-border);
-  border-radius: 6px;
+  gap: 5px;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: 5px;
   color: var(--ovk-muted);
-  background: var(--background-primary);
+  background: transparent;
   font-size: var(--font-ui-smaller);
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
   cursor: var(--cursor);
 }
@@ -831,12 +837,12 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  min-height: 28px;
-  padding: 0 9px;
-  border: 1px solid var(--ovk-border);
+  min-height: 26px;
+  padding: 0 8px;
+  border: 0;
   border-radius: 6px;
-  color: var(--ovk-muted);
-  background: var(--background-primary);
+  color: var(--ovk-faint);
+  background: transparent;
   font-size: var(--font-ui-smaller);
   cursor: var(--cursor);
   white-space: nowrap;
@@ -868,16 +874,18 @@
   gap: 7px;
 }
 
+/* Clean, borderless tag chips (Zach: "show them as clean tags") — a subtle flat
+   fill on the note background, no outlines. */
 .ovk-render-pill {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   max-width: 100%;
-  padding: 4px 9px;
-  border: 1px solid var(--ovk-border);
-  border-radius: 7px;
+  padding: 3px 9px;
+  border: 0;
+  border-radius: 6px;
   color: var(--text-normal);
-  background: var(--background-primary);
+  background: var(--ovk-hover);
   font-size: var(--font-ui-smaller);
   white-space: nowrap;
 }
@@ -931,24 +939,31 @@
   font-size: calc(var(--font-ui-smaller) - 1px);
 }
 
-/* AI-session panel — the seam to a bring-your-own agent (placeholder view). */
-.ovk-render-ai {
-  display: flex;
-  flex-direction: column;
-  gap: 9px;
-  padding: 12px;
-  border: 1px solid var(--ovk-border);
-  border-radius: 9px;
-  background: color-mix(in srgb, var(--background-secondary) 45%, var(--background-primary));
+/* ── Bottom session launcher ──────────────────────────────────────────────── */
+/* Its own block below the note body, separated by a hairline — not a box. */
+.ovk-launch-block {
+  margin-top: 1.5em;
+  padding-top: 14px;
+  border-top: 1px solid var(--background-modifier-border);
 }
 
-.ovk-render-ai-head {
+.ovk-edit-launch {
+  margin: 0.2em 0 0.6em;
+}
+
+.ovk-launch {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ovk-launch-head {
   display: flex;
   align-items: center;
   gap: 8px;
 }
 
-.ovk-render-ai-title {
+.ovk-launch-title {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -956,108 +971,229 @@
   font-weight: 600;
 }
 
-.ovk-render-ai-icon {
+.ovk-launch-icon {
   display: inline-flex;
   color: var(--interactive-accent);
 }
 
-.ovk-render-ai-icon svg {
+.ovk-launch-icon svg {
   width: 15px;
   height: 15px;
 }
 
-.ovk-render-ai-tag {
+.ovk-launch-tag {
   margin-left: auto;
   color: var(--ovk-faint);
   font-size: calc(var(--font-ui-smaller) - 1px);
 }
 
-.ovk-render-ai-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 7px;
+.ovk-launch-session {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  padding: 2px 8px;
+  border-radius: 5px;
+  color: var(--ovk-muted);
+  background: var(--ovk-hover);
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-smaller);
 }
 
-.ovk-render-ai-button {
+.ovk-launch-session-icon svg {
+  width: 12px;
+  height: 12px;
+}
+
+/* — inline "about to launch" config (agent · model · effort · new branch) — */
+.ovk-launch-config {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.ovk-launch-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 9px;
+}
+
+.ovk-launch-field {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   min-height: 30px;
-  padding: 0 11px;
+  padding: 0 9px;
   border: 1px solid var(--ovk-border);
-  border-radius: 6px;
-  color: var(--text-normal);
+  border-radius: 7px;
   background: var(--background-primary);
+}
+
+.ovk-launch-field-icon {
+  display: inline-flex;
+  color: var(--ovk-muted);
+}
+
+.ovk-launch-field-icon svg {
+  width: 14px;
+  height: 14px;
+}
+
+.ovk-launch-select,
+.ovk-launch-model {
+  border: 0;
+  background: transparent;
+  color: var(--text-normal);
+  font-size: var(--font-ui-smaller);
+  outline: none;
+  box-shadow: none;
+}
+
+.ovk-launch-select {
+  padding-right: 2px;
+  cursor: var(--cursor);
+}
+
+.ovk-launch-model {
+  width: 92px;
+}
+
+.ovk-launch-slider {
+  width: 92px;
+  accent-color: var(--interactive-accent);
+  cursor: var(--cursor);
+}
+
+.ovk-launch-effort-label {
+  min-width: 48px;
+  color: var(--ovk-muted);
+  font-size: var(--font-ui-smaller);
+  text-transform: capitalize;
+}
+
+.ovk-launch-branch {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.ovk-launch-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ovk-muted);
   font-size: var(--font-ui-smaller);
   cursor: var(--cursor);
 }
 
-.ovk-render-ai-button:hover {
-  background: var(--ovk-hover);
+.ovk-launch-checkbox input {
+  margin: 0;
 }
 
-.ovk-render-ai-primary {
-  color: var(--text-on-accent);
-  background: var(--interactive-accent);
-  border-color: var(--interactive-accent);
-}
-
-.ovk-render-ai-primary:hover {
-  background: var(--interactive-accent-hover);
-}
-
-.ovk-render-ai-button-icon {
+.ovk-launch-branch-icon {
   display: inline-flex;
 }
 
-.ovk-render-ai-button-icon svg {
+.ovk-launch-branch-icon svg {
+  width: 14px;
+  height: 14px;
+}
+
+.ovk-launch-branch-name {
+  min-height: 28px;
+  padding: 0 9px;
+  border: 1px solid var(--ovk-border);
+  border-radius: 6px;
+  background: var(--background-primary);
+  color: var(--text-normal);
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-smaller);
+}
+
+.ovk-launch-branch-name:disabled {
+  opacity: 0.45;
+}
+
+/* — actions: Start / Resume + copy prompt — */
+.ovk-launch-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ovk-launch-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 0 13px;
+  border: 1px solid var(--ovk-border);
+  border-radius: 7px;
+  color: var(--text-normal);
+  background: var(--background-primary);
+  font-size: var(--font-ui-small);
+  cursor: var(--cursor);
+}
+
+.ovk-launch-button:hover {
+  background: var(--ovk-hover);
+}
+
+.ovk-launch-button-icon {
+  display: inline-flex;
+}
+
+.ovk-launch-button-icon svg {
   width: 15px;
   height: 15px;
 }
 
-.ovk-render-ai-chats {
+.ovk-launch-primary {
+  color: var(--text-on-accent);
+  background: var(--interactive-accent);
+  border-color: var(--interactive-accent);
+  font-weight: 600;
+}
+
+.ovk-launch-primary:hover {
+  background: var(--interactive-accent-hover);
+}
+
+.ovk-launch-chats {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
 
-.ovk-render-ai-chats-label {
+.ovk-launch-chats-label {
   color: var(--ovk-muted);
   font-size: var(--font-ui-smaller);
   font-weight: 600;
 }
 
-.ovk-render-chat {
+.ovk-launch-chat {
   display: inline-flex;
   align-items: center;
   gap: 5px;
   padding: 2px 8px;
   border-radius: 5px;
   color: var(--text-accent);
-  background: var(--background-primary);
+  background: var(--ovk-hover);
   font-size: var(--font-ui-smaller);
   text-decoration: none;
   cursor: var(--cursor);
 }
 
-.ovk-render-chat:hover {
-  background: var(--ovk-hover);
+.ovk-launch-chat:hover {
+  background: var(--background-modifier-active-hover);
 }
 
-.ovk-render-chat-icon {
-  display: inline-flex;
-}
-
-.ovk-render-chat-icon svg {
+.ovk-launch-chat-icon svg {
   width: 13px;
   height: 13px;
-}
-
-.ovk-render-ai-empty {
-  color: var(--ovk-faint);
-  font-size: var(--font-ui-smaller);
-  line-height: 1.5;
 }
 
 .ovk-render-foot {

@@ -13,7 +13,10 @@ export const DEFAULT_SETTINGS: ObsidianVibeKanbanSettings = {
   defaultEffort: 'high',
   openNewCardInNewWindow: false,
   renderedCardView: true,
+  insertBoardHeading: true,
+  boardHeadingText: 'Vibe Kanban',
   terminalCommand: '',
+  bypassPermissions: true,
   selfHealEnabled: true,
   bridgeRepoPath: 'Projects/Obsidian Vibe Kanban/plugin',
   knownWorkspaces: []
@@ -116,6 +119,14 @@ export class ObsidianVibeKanbanSettingTab extends PluginSettingTab {
       }));
 
     new Setting(containerEl)
+      .setName('Bypass permissions (no approval prompts)')
+      .setDesc('Run the in-panel Claude Code agent in bypass mode, so it executes tools without ever stopping to ask. On (default) means the session never shows an Approve/Deny card — like a bypass-mode terminal. Turn off for supervised mode, where every tool call must be approved in the AI panel.')
+      .addToggle((toggle) => toggle.setValue(this.plugin.settings.bypassPermissions).onChange(async (value) => {
+        this.plugin.settings.bypassPermissions = value;
+        await this.plugin.saveSettings();
+      }));
+
+    new Setting(containerEl)
       .setName('Self-heal on protocol drift')
       .setDesc('When the agent bridge sees a Claude Code event type it does not understand yet (the CLI updated ahead of the parser), automatically dispatch a Claude session in the plugin repo to teach the bridge the new event and add a test. Runs autonomously in the plugin repo only (git-reversible); review the diff after.')
       .addToggle((toggle) => toggle.setValue(this.plugin.settings.selfHealEnabled).onChange(async (value) => {
@@ -138,6 +149,28 @@ export class ObsidianVibeKanbanSettingTab extends PluginSettingTab {
         this.plugin.settings.renderedCardView = value;
         await this.plugin.saveSettings();
       }));
+
+    new Setting(containerEl)
+      .setName('Add a heading above inserted boards')
+      .setDesc('When you run “Insert board in current note”, also insert an H1 heading above the board embed. A board embed on its own is invisible to Obsidian’s outline / header navigation; the heading gives it an anchor there and makes the whole board easy to select, rename, or delete. Turn off to insert only the board.')
+      .addToggle((toggle) => toggle.setValue(this.plugin.settings.insertBoardHeading).onChange(async (value) => {
+        this.plugin.settings.insertBoardHeading = value;
+        await this.plugin.saveSettings();
+        this.display();
+      }));
+
+    if (this.plugin.settings.insertBoardHeading) {
+      new Setting(containerEl)
+        .setName('Board heading text')
+        .setDesc('The H1 text inserted above the board. You can always rename or delete it in the note afterwards.')
+        .addText((text) => text
+          .setPlaceholder(DEFAULT_SETTINGS.boardHeadingText)
+          .setValue(this.plugin.settings.boardHeadingText)
+          .onChange(async (value) => {
+            this.plugin.settings.boardHeadingText = value.trim() || DEFAULT_SETTINGS.boardHeadingText;
+            await this.plugin.saveSettings();
+          }));
+    }
 
     new Setting(containerEl)
       .setName('Open new cards in a new window')

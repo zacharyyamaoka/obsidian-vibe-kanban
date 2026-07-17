@@ -12,6 +12,7 @@ export const ISSUE_PROPERTIES = {
   model: 'vibe-model',
   effort: 'vibe-effort',
   session: 'vibe-session',
+  branch: 'vibe-branch',
   parent: 'vibe-parent',
   related: 'vibe-related',
   description: 'vibe-description',
@@ -89,6 +90,8 @@ export interface IssueData {
   model: string;
   effort: Effort;
   session: string;
+  /** Git branch the agent should work on. Empty = the workspace's current branch. */
+  branch: string;
   parent: string;
   related: string[];
   description: string;
@@ -130,7 +133,22 @@ export interface ObsidianVibeKanbanSettings {
   defaultEffort: Effort;
   openNewCardInNewWindow: boolean;
   renderedCardView: boolean;
+  /**
+   * When true (default), "Insert board in current note" prepends an H1 heading
+   * above the board embed so the board appears in Obsidian's outline / header
+   * navigation and is easy to select, rename, or delete as a unit.
+   */
+  insertBoardHeading: boolean;
+  /** The H1 text used when `insertBoardHeading` is on. */
+  boardHeadingText: string;
   terminalCommand: string;
+  /**
+   * When true (default), the in-panel Claude Code agent runs in bypass mode
+   * (`--permission-mode=bypassPermissions`): tools run without ever raising an
+   * Approve/Deny prompt. Turn off for supervised mode, where each tool call must
+   * be approved in the AI panel.
+   */
+  bypassPermissions: boolean;
   selfHealEnabled: boolean;
   bridgeRepoPath: string;
   knownWorkspaces: string[];

@@ -56,6 +56,21 @@ export type Effort = 'low' | 'medium' | 'high' | 'xhigh';
 export type RunMode = 'observe' | 'supervised';
 
 /**
+ * How tool calls are gated for a session:
+ * - `bypass`     → launch the CLI with `--permission-mode=bypassPermissions`, so it
+ *                  runs every tool without ever asking. No `can_use_tool` request is
+ *                  raised, so the panel never shows an Approve/Deny card. This is the
+ *                  default: Zach wants the card's agent to "just run" like a
+ *                  bypass-mode terminal, never stopping to click Approve.
+ * - `supervised` → the proven prompting set (`--permission-mode=default` +
+ *                  `--permission-prompt-tool=stdio`); each tool raises a
+ *                  `can_use_tool` control request the panel renders as Approve/Deny.
+ *                  Kept as an opt-in escape hatch (and used by the auto-approved
+ *                  self-heal session, which resolves those requests programmatically).
+ */
+export type PermissionMode = 'bypass' | 'supervised';
+
+/**
  * Keys that would silently turn the subscription-backed CLI into metered API or
  * cloud usage. The console strips them so "no API keys" is a guarantee, not a
  * hope (mirrors agents.py METERED_OR_CLOUD_ENV). CLAUDE_CODE_OAUTH_TOKEN stays —
@@ -108,19 +123,36 @@ export function buildSelfHealPrompt(eventType: string, rawEvent: Record<string, 
   ].join('\n');
 }
 
-/** The exact flag set the like_keras console proved against the real CLI. */
-export function claudeCommand(sessionId: string, hasHistory: boolean, effort: string): string[] {
-  const command = [
-    '-p',
-    '--permission-prompt-tool=stdio',
-    '--permission-mode=default',
+/**
+ * Build the CLI flags for one turn. The stream-json / resume / effort set is the
+ * one the like_keras console proved against the real CLI; `permissionMode` picks
+ * how tools are gated (see PermissionMode). Bypass is the default so the card's
+ * agent runs with no approval prompts.
+ */
+export function claudeCommand(
+  sessionId: string,
+  hasHistory: boolean,
+  effort: string,
+  permissionMode: PermissionMode = 'bypass'
+): string[] {
+  const command = ['-p'];
+  if (permissionMode === 'bypass') {
+    // Run every tool without asking — the CLI raises no can_use_tool request, so
+    // the panel never shows an Approve/Deny card. This is "always bypass".
+    command.push('--permission-mode=bypassPermissions');
+  } else {
+    // Route each tool's permission request through stdio so the panel can render
+    // an Approve/Deny card (or the self-heal session can auto-resolve it).
+    command.push('--permission-prompt-tool=stdio', '--permission-mode=default');
+  }
+  command.push(
     '--verbose',
     '--output-format=stream-json',
     '--input-format=stream-json',
     '--include-partial-messages',
     '--replay-user-messages',
     '--effort', effort
-  ];
+  );
   command.push(hasHistory ? '--resume' : '--session-id', sessionId);
   return command;
 }
@@ -154,6 +186,9 @@ export class ClaudeBridge {
       // the confined self-heal session (running in the plugin's own git repo), so
       // it can autonomously patch the bridge. Never set for a user card session.
       autoApprove?: boolean;
+      // How tools are gated. Defaults to 'bypass' (no approval prompts ever). Set
+      // 'supervised' to route each tool through the Approve/Deny panel.
+      permissionMode?: PermissionMode;
     }
   ) {
     this.sessionId = opts.sessionId;
@@ -172,7 +207,7 @@ export class ClaudeBridge {
     // dropped) to enforce the no-API-key guarantee.
     const ambient = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {};
     const env = { ...ambient, ...(this.opts.env ?? {}), NO_COLOR: '1', TERM: 'dumb' };
-    this.proc = this.opts.spawn('claude', claudeCommand(this.sessionId, this.hasHistory, effort), {
+    this.proc = this.opts.spawn('claude', claudeCommand(this.sessionId, this.hasHistory, effort, this.opts.permissionMode ?? 'bypass'), {
       cwd: this.opts.cwd || undefined,
       env,
       stdio: ['pipe', 'pipe', 'pipe']

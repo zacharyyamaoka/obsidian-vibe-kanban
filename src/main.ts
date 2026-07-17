@@ -4,15 +4,18 @@ import { ClaudeBridge, buildSelfHealPrompt, subscriptionEnv, type SpawnLike } fr
 import { VIBE_KANBAN_AI_VIEW_TYPE, VibeKanbanAiView } from './ai-view';
 import { isSessionId, newSessionId, resumePlan, sessionShellCommand, startPlan, terminalArgv } from './agent-session';
 import { VIBE_KANBAN_BASE_VIEW_TYPE, VibeKanbanBasesView } from './bases-board';
-import { inlineBoardEmbed, joinVaultPath, parentFolder, renderVibeKanbanBase, safeBoardName } from './board-template';
+import { inlineBoardEmbed, inlineBoardInsertion, joinVaultPath, parentFolder, renderVibeKanbanBase, safeBoardName } from './board-template';
 import { discoverProjects, type ProjectRef } from './projects';
 import type { EditorView } from '@codemirror/view';
-import { agentLabel, asString, asStringList, buildIssuePrompt, isAiChatLink, priorityLabel, stripWikiSyntax } from './core';
+import { agentLabel, asString, asStringList, buildIssuePrompt, defaultBranchName, isAiChatLink, priorityLabel, stripWikiSyntax } from './core';
 import { issueCardEditorExtension, refreshCardEffect } from './edit-card';
 import { IssueStore } from './issue-store';
 import { NewBoardModal, NewIssueModal } from './modals';
 import { DEFAULT_SETTINGS, ObsidianVibeKanbanSettingTab } from './settings';
-import { ISSUE_MARKER, ISSUE_PROPERTIES, STATUS_DEFINITIONS, type BoardFilter, type NewBoardInput, type NewIssueInput, type ObsidianVibeKanbanSettings, type OpenTarget } from './types';
+import { ISSUE_MARKER, ISSUE_PROPERTIES, STATUS_DEFINITIONS, type AgentKind, type BoardFilter, type Effort, type NewBoardInput, type NewIssueInput, type ObsidianVibeKanbanSettings, type OpenTarget } from './types';
+
+/** The card-effort scale, low→max, indexed by the launcher's effort slider. */
+const EFFORT_SCALE: Effort[] = ['low', 'medium', 'high', 'max'];
 
 type InlineBoard = {
   file: TFile;
@@ -187,11 +190,19 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
    * Open a card note. Defaults to the user's window preference: same window (the
    * board stays one back-navigation away) unless "open new cards in a new window"
    * is on. Callers can force a target — a card's Ctrl/Cmd-click passes 'window'.
+   *
+   * `opts.focusTitle` reproduces Obsidian's own Ctrl+N: a freshly created card opens
+   * in editing mode with its inline title focused and fully selected, so you can name
+   * it immediately with no second click. `{ rename: 'all' }` is the same ephemeral
+   * state Obsidian sets when *it* creates a note, so the title text arrives highlighted.
    */
-  async openIssue(file: TFile, target?: OpenTarget): Promise<void> {
+  async openIssue(file: TFile, target?: OpenTarget, opts?: { focusTitle?: boolean }): Promise<void> {
     const resolved = target ?? (this.settings.openNewCardInNewWindow ? 'window' : 'same');
     const leaf = this.leafForTarget(resolved);
-    await leaf.openFile(file);
+    const openState = opts?.focusTitle
+      ? { active: true, state: { mode: 'source' }, eState: { rename: 'all' } }
+      : undefined;
+    await leaf.openFile(file, openState);
     await this.app.workspace.revealLeaf(leaf);
   }
 
@@ -231,7 +242,7 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     return null;
   }
 
-  async openAgentChat(file: TFile): Promise<void> {
+  async openAgentChat(file: TFile, autoStart = false): Promise<void> {
     const existing = this.app.workspace.getLeavesOfType(VIBE_KANBAN_AGENT_VIEW_TYPE);
     const leaf: WorkspaceLeaf | null = existing[0] ?? this.app.workspace.getRightLeaf(false);
     if (!leaf) {
@@ -239,8 +250,22 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
       return;
     }
     await leaf.setViewState({ type: VIBE_KANBAN_AGENT_VIEW_TYPE, active: true, state: { path: file.path } });
-    if (leaf.view instanceof VibeKanbanAgentView) await leaf.view.showIssue(file);
+    if (leaf.view instanceof VibeKanbanAgentView) {
+      await leaf.view.showIssue(file);
+      // Start session: the note is the context, so fire the first turn with no
+      // typing. kickoff() no-ops on a card that already has a resumable session.
+      if (autoStart) await leaf.view.kickoff();
+    }
     await this.app.workspace.revealLeaf(leaf);
+  }
+
+  /**
+   * The card's "Start session" action: open the agent console bound to this card
+   * and immediately begin the run using the note itself as the prompt — no chat
+   * box, exactly as Zach asked ("the entire note is the initial text input").
+   */
+  async startCardSession(file: TFile): Promise<void> {
+    await this.openAgentChat(file, true);
   }
 
   /**
@@ -308,6 +333,10 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
       sessionId: newSessionId(),
       hasHistory: false,
       env: subscriptionEnv(ambient),
+      // Keep the proven prompt-then-auto-resolve flow: request each tool via stdio
+      // and accept it programmatically (autoApprove), unchanged by the card default
+      // flipping to bypass. Confined to the reversible plugin repo.
+      permissionMode: 'supervised',
       autoApprove: true,
       emit: (event) => {
         if (event.type === 'error') console.error('Vibe Kanban self-heal:', event.message);
@@ -494,10 +523,14 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
       return;
     }
 
+    // Optionally prepend an H1 so the board shows up in the outline / header
+    // navigation and is easy to select, rename, or delete as a unit (settings).
+    const heading = this.settings.insertBoardHeading ? this.settings.boardHeadingText : null;
+    const block = inlineBoardInsertion(linktext, heading);
     const cursor = editor.getCursor();
     const line = editor.getLine(cursor.line);
     const prefix = line.trim() ? '\n\n' : '';
-    editor.replaceRange(`${prefix}${embed}\n`, cursor);
+    editor.replaceRange(`${prefix}${block}\n`, cursor);
     new Notice(board.created
       ? 'Created a project-local board. New cards will link to this note automatically.'
       : 'Inserted the project-local board. New cards will link to this note automatically.');
@@ -613,6 +646,35 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
       button.toggleClass('is-active', shown);
     });
     el.prepend(card);
+    // The session launcher lives at the BOTTOM of the note (Zach: "at the bottom of
+    // this page … a button that allows me to launch or resume my ai agent"). The
+    // frontmatter section is detached while the post-processor runs, so defer the
+    // append until the body sections are in the sizer, then place it last (once).
+    this.appendReadingLauncher(el, file);
+  }
+
+  /**
+   * Append the session launcher after the note body in Reading view (deduped).
+   * Reading-view sections are rendered on a DETACHED subtree and attached later, so
+   * `closest()` is null at post-processor time — retry across a few frames until the
+   * reading pane's sizer is connected, then place the launcher as its last child.
+   */
+  private appendReadingLauncher(frontmatterEl: HTMLElement, file: TFile): void {
+    let tries = 0;
+    const place = (): void => {
+      const view = frontmatterEl.closest('.markdown-reading-view');
+      const sizer = (view?.querySelector('.markdown-preview-sizer')
+        ?? frontmatterEl.closest('.markdown-preview-sizer')) as HTMLElement | null;
+      if (!sizer || !sizer.isConnected) {
+        if (tries++ < 20) requestAnimationFrame(place);
+        return;
+      }
+      const frontmatter = this.app.metadataCache.getFileCache(file)?.frontmatter as Record<string, unknown> | undefined;
+      if (asString(frontmatter?.[ISSUE_PROPERTIES.marker]).toLowerCase() !== ISSUE_MARKER) return;
+      sizer.querySelector(':scope > .ovk-launch-block')?.remove();
+      sizer.appendChild(this.buildLauncherBlock(file, frontmatter));
+    };
+    requestAnimationFrame(place);
   }
 
   /**
@@ -689,9 +751,6 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
       for (const tag of tags) relations.createSpan({ cls: 'ovk-render-tag', text: `#${tag}` });
     }
 
-    // — AI session panel (placeholder for the native AI view) —
-    this.renderCardAiPanel(card, file);
-
     // — faint provenance footer —
     const created = asString(frontmatter?.[ISSUE_PROPERTIES.created]);
     const modified = asString(frontmatter?.[ISSUE_PROPERTIES.modified]);
@@ -720,53 +779,151 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
       const view = leaf.view;
       if (view instanceof MarkdownView && view.file?.path === file.path) {
         const cm = (view.editor as unknown as { cm?: EditorView }).cm;
-        cm?.dispatch({ effects: refreshCardEffect.of() });
+        cm?.dispatch({ effects: refreshCardEffect.of(null) });
       }
     }
   }
 
   /**
-   * The AI-session panel on the rendered card. Vibe Kanban ships no AI, so this is
-   * the seam to a bring-your-own agent: it opens the right-sidebar dock, copies an
-   * agent-ready prompt, and links out to the card's associated AI chats. It is a
-   * deliberate placeholder until the native in-app AI view is built.
+   * The standalone launcher block rendered at the bottom of an issue note (below
+   * the body) in both Reading view and Live Preview. Reuses the flat `.ovk-card-render`
+   * surface so it sits directly on the note background, no box.
    */
-  private renderCardAiPanel(card: HTMLElement, file: TFile): void {
-    const panel = card.createDiv({ cls: 'ovk-render-ai' });
-    const head = panel.createDiv({ cls: 'ovk-render-ai-head' });
-    const heading = head.createDiv({ cls: 'ovk-render-ai-title' });
-    setIcon(heading.createSpan({ cls: 'ovk-render-ai-icon' }), 'bot');
+  buildLauncherBlock(file: TFile, frontmatter: Record<string, unknown> | undefined): HTMLElement {
+    const block = document.createElement('section');
+    block.addClass('ovk-card-render');
+    block.addClass('ovk-launch-block');
+    block.setAttr('aria-label', 'Vibe Kanban session launcher');
+    this.renderCardLauncher(block, file, frontmatter);
+    return block;
+  }
+
+  /**
+   * The bottom-of-card session launcher — the note's "Run this" control. The whole
+   * note above is the agent's context (there is no chat input here). When the card
+   * has no session yet it renders the launch options inline — agent, model, effort,
+   * and an optional new git branch — then a **Start session** button that opens the
+   * agent console and kicks off the run with the note as the prompt. Once a session
+   * exists it collapses to **Resume session**, reopening that exact conversation.
+   */
+  private renderCardLauncher(card: HTMLElement, file: TFile, frontmatter: Record<string, unknown> | undefined): void {
+    const agent = (asString(frontmatter?.[ISSUE_PROPERTIES.agent], 'claude-code') || 'claude-code') as AgentKind;
+    const session = asString(frontmatter?.[ISSUE_PROPERTIES.session]);
+    const hasSession = isSessionId(session);
+    const manual = agent === 'manual';
+
+    const panel = card.createDiv({ cls: 'ovk-launch' });
+    const head = panel.createDiv({ cls: 'ovk-launch-head' });
+    const heading = head.createDiv({ cls: 'ovk-launch-title' });
+    setIcon(heading.createSpan({ cls: 'ovk-launch-icon' }), 'bot');
     heading.createSpan({ text: 'AI session' });
-    head.createSpan({ cls: 'ovk-render-ai-tag', text: 'Placeholder · native view TBD' });
+    if (hasSession) {
+      const chip = head.createSpan({ cls: 'ovk-launch-session', attr: { title: `Bound to session ${session}` } });
+      setIcon(chip.createSpan({ cls: 'ovk-launch-session-icon' }), 'link');
+      chip.createSpan({ text: session.slice(0, 8) });
+    } else if (!manual) {
+      head.createSpan({ cls: 'ovk-launch-tag', text: 'the note above is the context' });
+    }
 
-    const actions = panel.createDiv({ cls: 'ovk-render-ai-actions' });
-    const openButton = actions.createEl('button', { cls: 'ovk-render-ai-button ovk-render-ai-primary', attr: { type: 'button' } });
-    setIcon(openButton.createSpan({ cls: 'ovk-render-ai-button-icon' }), 'messages-square');
-    openButton.createSpan({ text: 'Continue chat' });
-    openButton.onclick = () => void this.openAiSession(file);
+    // Launch options — only shown when there is no session to resume yet.
+    if (!hasSession && !manual) this.renderLaunchConfig(panel, file, frontmatter);
 
-    const copyButton = actions.createEl('button', { cls: 'ovk-render-ai-button', attr: { type: 'button' } });
-    setIcon(copyButton.createSpan({ cls: 'ovk-render-ai-button-icon' }), 'clipboard-copy');
+    const actions = panel.createDiv({ cls: 'ovk-launch-actions' });
+    if (!manual) {
+      const primary = actions.createEl('button', { cls: 'ovk-launch-button ovk-launch-primary', attr: { type: 'button' } });
+      setIcon(primary.createSpan({ cls: 'ovk-launch-button-icon' }), hasSession ? 'play' : 'rocket');
+      primary.createSpan({ text: hasSession ? 'Resume session' : 'Start session' });
+      primary.onclick = () => void (hasSession ? this.openAgentChat(file) : this.startCardSession(file));
+    }
+    const copyButton = actions.createEl('button', { cls: 'ovk-launch-button', attr: { type: 'button' } });
+    setIcon(copyButton.createSpan({ cls: 'ovk-launch-button-icon' }), 'clipboard-copy');
     copyButton.createSpan({ text: 'Copy agent prompt' });
     copyButton.onclick = () => void this.copyIssuePrompt(file);
 
     const chats = this.collectChatLinks(file);
-    const list = panel.createDiv({ cls: 'ovk-render-ai-chats' });
     if (chats.length) {
-      list.createSpan({ cls: 'ovk-render-ai-chats-label', text: 'Linked chats' });
+      const list = panel.createDiv({ cls: 'ovk-launch-chats' });
+      list.createSpan({ cls: 'ovk-launch-chats-label', text: 'Chats' });
       for (const chat of chats) {
-        const link = list.createEl('a', { cls: 'ovk-render-chat internal-link', attr: { href: chat.file.path } });
+        const link = list.createEl('a', { cls: 'ovk-launch-chat internal-link', attr: { href: chat.file.path } });
         link.dataset.href = chat.file.path;
-        setIcon(link.createSpan({ cls: 'ovk-render-chat-icon' }), 'message-square');
+        setIcon(link.createSpan({ cls: 'ovk-launch-chat-icon' }), 'message-square');
         link.createSpan({ text: chat.text });
         link.onclick = (event) => {
           event.preventDefault();
           void this.app.workspace.openLinkText(chat.file.path, file.path, Keymap.isModEvent(event));
         };
       }
-    } else {
-      list.createSpan({ cls: 'ovk-render-ai-empty', text: 'No linked AI chats yet — link a [[… (CHAT)]] transcript or open a session.' });
     }
+  }
+
+  /**
+   * The inline "about to launch" controls (Zach's Vibe Kanban composer, minus the
+   * text box — the note is the text). Agent, model, and effort persist to the
+   * card's frontmatter on change; the new-branch toggle writes `vibe-branch` so the
+   * agent is told to isolate its work on that branch. Each write re-renders the
+   * card, which is why text inputs commit on `change` (blur), not per keystroke.
+   */
+  private renderLaunchConfig(panel: HTMLElement, file: TFile, frontmatter: Record<string, unknown> | undefined): void {
+    const agent = (asString(frontmatter?.[ISSUE_PROPERTIES.agent], 'claude-code') || 'claude-code') as AgentKind;
+    const model = asString(frontmatter?.[ISSUE_PROPERTIES.model], 'default');
+    const effort = (asString(frontmatter?.[ISSUE_PROPERTIES.effort], 'high') || 'high') as Effort;
+    const branch = asString(frontmatter?.[ISSUE_PROPERTIES.branch]);
+
+    const config = panel.createDiv({ cls: 'ovk-launch-config' });
+    const row = config.createDiv({ cls: 'ovk-launch-row' });
+
+    // agent
+    const agentField = row.createDiv({ cls: 'ovk-launch-field' });
+    setIcon(agentField.createSpan({ cls: 'ovk-launch-field-icon' }), 'bot');
+    const agentSelect = agentField.createEl('select', { cls: 'ovk-launch-select', attr: { title: 'Agent' } });
+    for (const [value, label] of [['claude-code', 'Claude Code'], ['codex', 'Codex'], ['manual', 'Manual']] as const) {
+      agentSelect.createEl('option', { value, text: label });
+    }
+    agentSelect.value = agent;
+    agentSelect.onchange = () => void this.store.update(file, { agent: agentSelect.value as AgentKind });
+
+    // model
+    const modelField = row.createDiv({ cls: 'ovk-launch-field' });
+    setIcon(modelField.createSpan({ cls: 'ovk-launch-field-icon' }), 'cpu');
+    const modelInput = modelField.createEl('input', { cls: 'ovk-launch-model', attr: { type: 'text', placeholder: 'model', title: 'Model', spellcheck: 'false' } });
+    modelInput.value = model;
+    modelInput.onchange = () => void this.store.update(file, { model: modelInput.value.trim() || 'default' });
+
+    // effort slider
+    const effortField = row.createDiv({ cls: 'ovk-launch-field ovk-launch-effort', attr: { title: 'Effort' } });
+    setIcon(effortField.createSpan({ cls: 'ovk-launch-field-icon' }), 'gauge');
+    const slider = effortField.createEl('input', { cls: 'ovk-launch-slider', attr: { type: 'range', min: '0', max: '3', step: '1' } });
+    const idx = EFFORT_SCALE.indexOf(effort);
+    slider.value = String(idx < 0 ? 2 : idx);
+    const effortLabel = effortField.createSpan({ cls: 'ovk-launch-effort-label', text: effort });
+    slider.oninput = () => effortLabel.setText(EFFORT_SCALE[Number(slider.value)] ?? 'high');
+    slider.onchange = () => void this.store.update(file, { effort: EFFORT_SCALE[Number(slider.value)] ?? 'high' });
+
+    // new branch
+    const branchRow = config.createDiv({ cls: 'ovk-launch-branch' });
+    const toggle = branchRow.createEl('label', { cls: 'ovk-launch-checkbox' });
+    const checkbox = toggle.createEl('input', { attr: { type: 'checkbox' } });
+    checkbox.checked = !!branch;
+    setIcon(toggle.createSpan({ cls: 'ovk-launch-branch-icon' }), 'git-branch');
+    toggle.createSpan({ text: 'New branch' });
+    const branchInput = branchRow.createEl('input', {
+      cls: 'ovk-launch-branch-name',
+      attr: { type: 'text', placeholder: 'branch name', title: 'Git branch to work on', spellcheck: 'false' }
+    });
+    branchInput.value = branch || defaultBranchName({ id: asString(frontmatter?.[ISSUE_PROPERTIES.id], file.basename), basename: file.basename });
+    branchInput.disabled = !branch;
+    checkbox.onchange = () => {
+      if (checkbox.checked) {
+        const name = branchInput.value.trim() || defaultBranchName({ id: asString(frontmatter?.[ISSUE_PROPERTIES.id], file.basename), basename: file.basename });
+        void this.store.update(file, { branch: name });
+      } else {
+        void this.store.update(file, { branch: '' });
+      }
+    };
+    branchInput.onchange = () => {
+      if (checkbox.checked) void this.store.update(file, { branch: branchInput.value.trim() });
+    };
   }
 
   private appendContextLink(parent: HTMLElement, raw: string, sourcePath: string): void {

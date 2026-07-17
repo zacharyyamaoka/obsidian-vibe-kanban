@@ -59,6 +59,7 @@ export class IssueStore {
       model: asString(propertyValue(frontmatter, ISSUE_PROPERTIES.model), 'default'),
       effort: (asString(propertyValue(frontmatter, ISSUE_PROPERTIES.effort), 'high') || 'high') as Effort,
       session: asString(propertyValue(frontmatter, ISSUE_PROPERTIES.session)),
+      branch: asString(propertyValue(frontmatter, ISSUE_PROPERTIES.branch)),
       parent: asString(propertyValue(frontmatter, ISSUE_PROPERTIES.parent)),
       related: asStringList(propertyValue(frontmatter, ISSUE_PROPERTIES.related)),
       description: asString(propertyValue(frontmatter, ISSUE_PROPERTIES.description)),
@@ -148,7 +149,7 @@ export class IssueStore {
     });
   }
 
-  async update(file: TFile, patch: Partial<Pick<IssueData, 'status' | 'priority' | 'order' | 'contexts' | 'workspace' | 'agent' | 'model' | 'effort' | 'session' | 'parent' | 'related'>>): Promise<void> {
+  async update(file: TFile, patch: Partial<Pick<IssueData, 'status' | 'priority' | 'order' | 'contexts' | 'workspace' | 'agent' | 'model' | 'effort' | 'session' | 'branch' | 'parent' | 'related'>>): Promise<void> {
     await this.app.fileManager.processFrontMatter(file, (frontmatter) => {
       for (const [key, value] of Object.entries(patch)) {
         const property = ISSUE_PROPERTIES[key as keyof typeof ISSUE_PROPERTIES];
@@ -203,6 +204,7 @@ export class IssueStore {
       `${ISSUE_PROPERTIES.agent}: ${input.agent}`,
       `${ISSUE_PROPERTIES.model}: ${yamlQuote(input.model)}`,
       `${ISSUE_PROPERTIES.effort}: ${input.effort}`,
+      `${ISSUE_PROPERTIES.branch}: ''`,
       input.parent ? `${ISSUE_PROPERTIES.parent}: ${yamlQuote(input.parent)}` : `${ISSUE_PROPERTIES.parent}: ''`,
       `${ISSUE_PROPERTIES.related}: []`,
       // Left blank on purpose: the card falls back to the note body until you or

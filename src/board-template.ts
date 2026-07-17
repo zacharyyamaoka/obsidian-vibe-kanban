@@ -33,6 +33,20 @@ export function inlineBoardEmbed(baseLinktext: string): string {
 }
 
 /**
+ * Builds the text "Insert board in current note" drops into the editor. A board
+ * embed on its own is invisible to Obsidian's outline / header navigation, so when
+ * `heading` is a non-empty string we prepend an H1 above the embed. That heading
+ * gives the board a stable anchor in the outline and makes it trivial to select,
+ * rename, or delete the board as one unit. Pass null / '' (heading disabled in
+ * settings) to insert only the embed, unchanged from before.
+ */
+export function inlineBoardInsertion(baseLinktext: string, heading: string | null): string {
+  const embed = inlineBoardEmbed(baseLinktext);
+  const title = heading?.trim();
+  return title ? `# ${title}\n\n${embed}` : embed;
+}
+
+/**
  * Extract the folder a Base scopes its notes to, by reading the `file.inFolder(...)`
  * filter out of raw Base file text. Handles both the plain `file.inFolder("X")`
  * form and the YAML double-quoted `"file.inFolder(\"X\")"` form Obsidian writes.

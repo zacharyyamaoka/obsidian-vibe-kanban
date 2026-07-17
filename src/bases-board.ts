@@ -116,16 +116,36 @@ export class VibeKanbanBasesView extends BasesView {
   }
 
   private configureWideEmbed(): void {
-    // The breakout is handled purely in CSS now (see styles.css — it mirrors the
-    // user's wide-tables.css snippet: break out the embed WRAPPER with a
-    // viewport-capped width). That works identically in Reading view and Live
-    // Preview and is never clipped by CM6's editor scroller, so no JS width
-    // juggling is needed. Just clear any inline styles an older build left behind
-    // so they don't fight the stylesheet.
+    // The breakout layout lives in CSS, but it must be capped at the EDITOR PANE
+    // width, not the viewport — otherwise the board overflows CM6's scroller (which
+    // is narrower than the window because of the sidebars) and its outer columns
+    // get clipped ("cut off at the reading edges"). CSS can't read the pane width,
+    // so measure it here and publish it as `--ovk-pane` on the embed wrapper; the
+    // stylesheet caps the breakout at `var(--ovk-pane)`. The embed attaches to the
+    // DOM asynchronously (CM6 virtualizes it), so retry across the attach and keep
+    // `--ovk-pane` fresh on pane resize.
     this.root.removeClass('ovk-wide-embed');
     for (const prop of ['width', 'max-width', 'margin-left']) {
       this.root.style.removeProperty(prop);
     }
+    let tries = 0;
+    const sync = (): void => {
+      const wrapper = this.root.closest('.internal-embed, .cm-embed-block, .bases-embed') as HTMLElement | null;
+      const pane = (this.root.closest('.cm-scroller')
+        ?? this.root.closest('.markdown-preview-view')
+        ?? this.root.closest('.view-content')) as HTMLElement | null;
+      if (!wrapper || !pane || pane.clientWidth === 0) {
+        if (tries++ < 30) requestAnimationFrame(sync);
+        return;
+      }
+      wrapper.style.setProperty('--ovk-pane', `${pane.clientWidth}px`);
+      this.resizeObserver?.disconnect();
+      this.resizeObserver = new ResizeObserver(() => {
+        if (pane.clientWidth > 0) wrapper.style.setProperty('--ovk-pane', `${pane.clientWidth}px`);
+      });
+      this.resizeObserver.observe(pane);
+    };
+    requestAnimationFrame(sync);
   }
 
   private async render(): Promise<void> {
@@ -415,10 +435,13 @@ export class VibeKanbanBasesView extends BasesView {
       frontmatter[ISSUE_PROPERTIES.agent] ??= this.plugin.settings.defaultAgent;
       frontmatter[ISSUE_PROPERTIES.model] ??= this.plugin.settings.defaultModel;
       frontmatter[ISSUE_PROPERTIES.effort] ??= this.plugin.settings.defaultEffort;
+      frontmatter[ISSUE_PROPERTIES.branch] ??= '';
       frontmatter[ISSUE_PROPERTIES.created] ??= timestamp;
       frontmatter[ISSUE_PROPERTIES.modified] = timestamp;
     });
-    await this.plugin.openIssue(file);
+    // This is a modal-less "Untitled" quick-create, so land the cursor on the inline
+    // title (selected) exactly like Ctrl+N — the user names the card without a second click.
+    await this.plugin.openIssue(file, undefined, { focusTitle: true });
   }
 
   /**
@@ -477,11 +500,43 @@ export class VibeKanbanBasesView extends BasesView {
     const configuredFile = configuredPath ? this.plugin.app.vault.getAbstractFileByPath(configuredPath) : null;
     if (configuredFile instanceof TFile) return [fileLink(this.plugin, configuredFile)];
 
-    const evaluated = this.config.getEvaluatedFormula(this, 'newCardContext').toString().trim();
-    if (!evaluated || evaluated === 'null') return [];
-    if (/^!?\[\[.+\]\]$/.test(evaluated)) return [evaluated.replace(/^!/, '')];
-    const file = this.plugin.app.vault.getAbstractFileByPath(evaluated);
-    if (file instanceof TFile) return [fileLink(this.plugin, file)];
-    return [`[[${stripWikiSyntax(evaluated).replace(/\.md$/i, '')}]]`];
+    let evaluated = '';
+    try {
+      evaluated = this.config.getEvaluatedFormula(this, 'newCardContext').toString().trim();
+    } catch {
+      evaluated = '';
+    }
+    if (evaluated && evaluated !== 'null') {
+      if (/^!?\[\[.+\]\]$/.test(evaluated)) return [evaluated.replace(/^!/, '')];
+      const file = this.plugin.app.vault.getAbstractFileByPath(evaluated);
+      if (file instanceof TFile) return [fileLink(this.plugin, file)];
+      return [`[[${stripWikiSyntax(evaluated).replace(/\.md$/i, '')}]]`];
+    }
+
+    // Fallback: link the note this board is embedded in. A "Linked to this note"
+    // view filters on `file.hasLink(this.file)`, so a new card must link the host
+    // note to satisfy the board's own filter and keep showing up on that page —
+    // the key Bases interaction the user relies on. This makes the guarantee hold
+    // even when the Base omits an explicit `newCardContext` / `contextFile` (e.g.
+    // an embedded board dropped into a DP/FR note).
+    const host = this.hostNoteFile();
+    return host ? [fileLink(this.plugin, host)] : [];
+  }
+
+  /**
+   * The Markdown note this board is embedded in — Bases' `this.file` for an
+   * embedded view. Returns null for a standalone `.base` tab (whose leaf file is
+   * the Base itself, which must never be linked as a card context).
+   */
+  private hostNoteFile(): TFile | null {
+    let found: TFile | null = null;
+    this.plugin.app.workspace.iterateAllLeaves((leaf) => {
+      const view = leaf.view as { containerEl?: HTMLElement; file?: TFile };
+      if (!found && view.file instanceof TFile && view.file.extension === 'md'
+        && view.containerEl?.contains(this.root)) {
+        found = view.file;
+      }
+    });
+    return found;
   }
 }

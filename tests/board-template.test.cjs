@@ -23,6 +23,24 @@ test('creates clean companion paths and embed syntax without leaking markdown ex
   assert.equal(boardTemplate.inlineBoardEmbed('Kanban cards.base'), '![[Kanban cards.base#Linked to this note]]');
 });
 
+test('inlineBoardInsertion prepends an H1 heading when one is given, so the board is visible in the outline', () => {
+  const embed = '![[Kanban cards.base#Linked to this note]]';
+  // Heading on: an H1 sits above the embed, separated by a blank line.
+  assert.equal(
+    boardTemplate.inlineBoardInsertion('Kanban cards.base', 'Vibe Kanban'),
+    `# Vibe Kanban\n\n${embed}`
+  );
+  // Heading text is trimmed.
+  assert.equal(
+    boardTemplate.inlineBoardInsertion('Kanban cards.base', '  Sprint board  '),
+    `# Sprint board\n\n${embed}`
+  );
+  // Heading off (null) or blank/whitespace → the embed alone, unchanged.
+  assert.equal(boardTemplate.inlineBoardInsertion('Kanban cards.base', null), embed);
+  assert.equal(boardTemplate.inlineBoardInsertion('Kanban cards.base', ''), embed);
+  assert.equal(boardTemplate.inlineBoardInsertion('Kanban cards.base', '   '), embed);
+});
+
 test('reads a new card folder out of a Base file in both quote styles, and nulls out link-only scopes', () => {
   // Obsidian writes the folder filter YAML-escaped; the plain form also occurs.
   const escaped = '  and:\n    - "file.inFolder(\\"Projects/Obsidian Vibe Kanban/Kanban cards\\")"\n';
