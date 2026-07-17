@@ -1,4 +1,5 @@
 import { ItemView, Notice, TFile, WorkspaceLeaf, setIcon } from 'obsidian';
+import { isSessionId } from './agent-session';
 import { agentLabel, buildIssuePrompt } from './core';
 import type ObsidianVibeKanbanPlugin from './main';
 import { ISSUE_MARKER, ISSUE_PROPERTIES, STATUS_DEFINITIONS, type IssueData } from './types';
@@ -117,13 +118,35 @@ export class VibeKanbanAiView extends ItemView {
       setIcon(workspace.createSpan({ cls: 'ovk-ai-chip-icon' }), 'folder');
       workspace.createSpan({ text: issue.workspace });
     }
+    if (isSessionId(issue.session)) {
+      const session = strip.createSpan({ cls: 'ovk-ai-chip ovk-ai-chip-mono', attr: { title: `Bound to session ${issue.session}` } });
+      setIcon(session.createSpan({ cls: 'ovk-ai-chip-icon' }), 'link');
+      session.createSpan({ text: issue.session.slice(0, 8) });
+    }
   }
 
   private renderActions(parent: HTMLElement, file: TFile, issue: IssueData): void {
     const actions = parent.createDiv({ cls: 'ovk-ai-actions' });
-    this.actionButton(actions, 'clipboard-copy', 'Copy agent prompt', 'ovk-ai-button ovk-ai-button-primary', () => void this.copyPrompt(issue));
-    this.actionButton(actions, 'file-text', 'Open note', 'ovk-ai-button', () => void this.plugin.openIssue(file, false));
+    // The primary action is the seamless return: resume the card's session, or
+    // start one bound to it. Only CLI agents have a resumable session.
+    if (issue.agent !== 'manual') {
+      const hasSession = isSessionId(issue.session);
+      this.actionButton(
+        actions,
+        hasSession ? 'play' : 'terminal',
+        hasSession ? 'Resume session' : 'Start session',
+        'ovk-ai-button ovk-ai-button-primary',
+        () => void this.runSession(file)
+      );
+    }
+    this.actionButton(actions, 'file-text', 'Open note', 'ovk-ai-button', () => void this.plugin.openIssue(file, 'same'));
+    this.actionButton(actions, 'clipboard-copy', 'Copy prompt', 'ovk-ai-button', () => void this.copyPrompt(issue));
     this.actionButton(actions, 'code', 'View source', 'ovk-ai-button', () => void this.plugin.openInSource(file));
+  }
+
+  private async runSession(file: TFile): Promise<void> {
+    await this.plugin.runCardSession(file);
+    await this.render();
   }
 
   private renderStatus(parent: HTMLElement, file: TFile, issue: IssueData): void {

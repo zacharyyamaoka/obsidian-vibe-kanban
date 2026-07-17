@@ -11,6 +11,8 @@ export const DEFAULT_SETTINGS: ObsidianVibeKanbanSettings = {
   defaultModel: 'default',
   defaultEffort: 'high',
   openNewCardInNewWindow: false,
+  renderedCardView: true,
+  terminalCommand: '',
   knownWorkspaces: []
 };
 
@@ -93,6 +95,22 @@ export class ObsidianVibeKanbanSettingTab extends PluginSettingTab {
           this.plugin.settings.defaultEffort = value as Effort;
           await this.plugin.saveSettings();
         }));
+
+    new Setting(containerEl)
+      .setName('Terminal command')
+      .setDesc('How to open the agent session when you Resume/Start a card. Leave blank for the platform default (Linux: gnome-terminal). Use {cmd} for the command and {cwd} for the workspace, e.g. konsole --workdir {cwd} -e bash -lc "{cmd}". If launching fails, the exact resume command is copied to the clipboard instead.')
+      .addText((text) => text.setPlaceholder('gnome-terminal (auto)').setValue(this.plugin.settings.terminalCommand).onChange(async (value) => {
+        this.plugin.settings.terminalCommand = value.trim();
+        await this.plugin.saveSettings();
+      }));
+
+    new Setting(containerEl)
+      .setName('Rendered card view')
+      .setDesc('In Reading mode, replace an issue note’s raw Properties list with a clean, Vibe Kanban-style card (status, priority, workspace, agent, contexts) plus an AI-session panel. A “Properties” toggle and “View source” always reveal the underlying YAML. Turn this off to see the plain Obsidian properties.')
+      .addToggle((toggle) => toggle.setValue(this.plugin.settings.renderedCardView).onChange(async (value) => {
+        this.plugin.settings.renderedCardView = value;
+        await this.plugin.saveSettings();
+      }));
 
     new Setting(containerEl)
       .setName('Open new cards in a new window')

@@ -91,6 +91,7 @@ export class VibeKanbanBasesView extends BasesView {
 
   private readonly root: HTMLElement;
   private dragged: BoardEntry | null = null;
+  private selectedPath: string | null = null;
   private renderVersion = 0;
   private resizeObserver: ResizeObserver | null = null;
 
@@ -115,46 +116,61 @@ export class VibeKanbanBasesView extends BasesView {
   }
 
   private configureWideEmbed(): void {
-    const viewContent = this.root.closest('.view-content') as HTMLElement | null;
-    if (!viewContent) return;
     const setStyle = (element: HTMLElement, property: string, value: string): void => {
       if (element.style.getPropertyValue(property) !== value) element.style.setProperty(property, value);
     };
     const clearStyle = (element: HTMLElement, property: string): void => {
       if (element.style.getPropertyValue(property)) element.style.removeProperty(property);
     };
-    const apply = () => {
-      const baseView = this.root.parentElement as HTMLElement | null;
-      const embed = this.root.closest('.internal-embed') as HTMLElement | null;
-      const leaf = this.root.closest('.workspace-leaf-content') as HTMLElement | null;
-      const availableWidth = Math.min(viewContent.clientWidth, leaf?.clientWidth ?? viewContent.clientWidth);
-      if (!availableWidth) return;
-      if (embed && baseView) {
-        // `.cm-content > *` owns margins in Live Preview, so a negative margin
-        // gets overridden. Keep its native-width host as the anchor and center
-        // our own expanded renderer with relative positioning instead.
-        clearStyle(embed, 'width');
-        clearStyle(embed, 'max-width');
-        clearStyle(embed, 'margin-left');
-        setStyle(embed, 'overflow', 'visible');
-        clearStyle(baseView, 'width');
-        clearStyle(baseView, 'max-width');
-        setStyle(baseView, 'overflow', 'visible');
-        this.root.addClass('ovk-wide-embed');
-        setStyle(this.root, 'width', `${Math.min(1540, Math.max(1, availableWidth - 36))}px`);
-        setStyle(this.root, 'max-width', 'none');
-        clearStyle(this.root, 'margin-left');
-        return;
-      }
+    const reset = () => {
       this.root.removeClass('ovk-wide-embed');
       clearStyle(this.root, 'width');
       clearStyle(this.root, 'max-width');
       clearStyle(this.root, 'margin-left');
     };
+    const apply = () => {
+      // Re-query the whole chain every run: a Bases embed in Live Preview is
+      // inserted AFTER onDataUpdated fires and is detached/reattached as CM6
+      // virtualizes, so anything cached at setup time goes stale. Only widen when
+      // we are genuinely an attached `.internal-embed`; the tab (file) view has
+      // no embed host and keeps its native full-pane layout.
+      const viewContent = this.root.closest('.view-content') as HTMLElement | null;
+      const baseView = this.root.parentElement as HTMLElement | null;
+      const embed = this.root.closest('.internal-embed') as HTMLElement | null;
+      const leaf = this.root.closest('.workspace-leaf-content') as HTMLElement | null;
+      if (!embed || !baseView || !viewContent) { reset(); return; }
+      const availableWidth = Math.min(viewContent.clientWidth, leaf?.clientWidth ?? viewContent.clientWidth);
+      if (!availableWidth) return;
+      // `.cm-content > *` owns margins in Live Preview, so a negative margin gets
+      // overridden. Keep the native-width embed host as the centering anchor and
+      // expand our own renderer around it: width = full pane, then CSS
+      // `left:50%; translateX(-50%)` centers it in the pane (see styles.css).
+      clearStyle(embed, 'width');
+      clearStyle(embed, 'max-width');
+      clearStyle(embed, 'margin-left');
+      setStyle(embed, 'overflow', 'visible');
+      clearStyle(baseView, 'width');
+      clearStyle(baseView, 'max-width');
+      setStyle(baseView, 'overflow', 'visible');
+      this.root.addClass('ovk-wide-embed');
+      setStyle(this.root, 'width', `${Math.min(1540, Math.max(1, availableWidth - 36))}px`);
+      setStyle(this.root, 'max-width', 'none');
+      clearStyle(this.root, 'margin-left');
+    };
     apply();
-    if (this.resizeObserver) return;
-    this.resizeObserver = new ResizeObserver(apply);
-    this.resizeObserver.observe(viewContent);
+    // Self-heal across the async attach: retry on the next frames so a late DOM
+    // insertion (Live Preview / Bases) still widens without a manual resize.
+    requestAnimationFrame(apply);
+    window.setTimeout(apply, 60);
+    window.setTimeout(apply, 200);
+    // Track pane/leaf resize. Observe a stable ancestor when present, else the
+    // root itself so a later attach/resize still re-runs apply.
+    const observeTarget = (this.root.closest('.view-content') as HTMLElement | null)
+      ?? (this.root.closest('.workspace-leaf-content') as HTMLElement | null)
+      ?? this.root;
+    if (!this.resizeObserver) this.resizeObserver = new ResizeObserver(apply);
+    else this.resizeObserver.disconnect();
+    this.resizeObserver.observe(observeTarget);
   }
 
   private async render(): Promise<void> {
@@ -260,6 +276,7 @@ export class VibeKanbanBasesView extends BasesView {
   private renderCard(parent: HTMLElement, boardEntry: BoardEntry): void {
     const { entry, issue } = boardEntry;
     const card = parent.createDiv({ cls: `ovk-card ovk-priority-${issue.priority}` });
+    if (entry.file.path === this.selectedPath) card.addClass('is-selected');
     card.draggable = true;
     card.tabIndex = 0;
     card.setAttr('aria-label', `${issue.id}: ${issue.basename}`);
@@ -273,16 +290,30 @@ export class VibeKanbanBasesView extends BasesView {
       this.dragged = null;
       card.removeClass('is-dragging');
     };
-    // Plain click opens the card in the same window so the back arrow returns to
-    // the board; Ctrl/Cmd-click opens it in a separate window instead.
+    // A single plain click only selects the card (so it can be dragged/acted on);
+    // double-click opens it in the same window (the board is one back-navigation
+    // away); Ctrl/Cmd-click opens it in a separate window.
     card.onclick = (event) => {
       if (this.dragged) return;
-      void this.plugin.openIssue(entry.file, Keymap.isModEvent(event) ? 'window' : 'same');
+      if (Keymap.isModEvent(event)) {
+        void this.plugin.openIssue(entry.file, 'window');
+        return;
+      }
+      this.selectCard(card, entry.file.path);
     };
-    card.onkeydown = (event) => {
-      if (event.key !== 'Enter') return;
+    card.ondblclick = (event) => {
+      if (Keymap.isModEvent(event)) return;
       event.preventDefault();
       void this.plugin.openIssue(entry.file, 'same');
+    };
+    card.onkeydown = (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        void this.plugin.openIssue(entry.file, Keymap.isModEvent(event) ? 'window' : 'same');
+      } else if (event.key === ' ') {
+        event.preventDefault();
+        this.selectCard(card, entry.file.path);
+      }
     };
 
     const top = card.createDiv({ cls: 'ovk-card-top' });
@@ -314,6 +345,15 @@ export class VibeKanbanBasesView extends BasesView {
       event.stopPropagation();
       void this.plugin.openAiSession(entry.file);
     };
+  }
+
+  /** Mark a single card as selected (visual only); one selection at a time, persisted across re-renders. */
+  private selectCard(card: HTMLElement, path: string): void {
+    this.selectedPath = path;
+    for (const selected of Array.from(this.root.querySelectorAll('.ovk-card.is-selected'))) {
+      if (selected !== card) selected.removeClass('is-selected');
+    }
+    card.addClass('is-selected');
   }
 
   /**
@@ -399,7 +439,15 @@ export class VibeKanbanBasesView extends BasesView {
       ?? (`note.${ISSUE_PROPERTIES.contexts}` as BasesPropertyId));
     const timestamp = new Date().toISOString();
 
-    await this.createFileForView(undefined, (frontmatter) => {
+    // Create the card ourselves rather than via Bases' `createFileForView`, which
+    // pops a centered "new note" preview. Owning the file lets us open it per the
+    // user's window preference (same window by default, so the back arrow returns
+    // to the board) with no floating popover.
+    const folder = await this.resolveCardFolder(entries);
+    await this.ensureFolder(folder);
+    const path = this.uniqueCardPath(folder, 'Untitled');
+    const file = await this.plugin.app.vault.create(path, '');
+    await this.plugin.app.fileManager.processFrontMatter(file, (frontmatter) => {
       frontmatter[ISSUE_PROPERTIES.marker] = ISSUE_MARKER;
       frontmatter[ISSUE_PROPERTIES.id] = id;
       frontmatter[statusKey] = status;
@@ -415,6 +463,57 @@ export class VibeKanbanBasesView extends BasesView {
       frontmatter[ISSUE_PROPERTIES.created] ??= timestamp;
       frontmatter[ISSUE_PROPERTIES.modified] = timestamp;
     });
+    await this.plugin.openIssue(file);
+  }
+
+  /**
+   * Resolve the folder a new card must land in so it still matches this Base's
+   * query. Existing cards already sit inside the Base's `file.inFolder(...)`
+   * scope, so their folder is the safest source; a still-empty board falls back
+   * to reading the folder out of the Base file, then to the plugin default.
+   */
+  private async resolveCardFolder(entries: BoardEntry[]): Promise<string> {
+    const parent = entries[0]?.entry.file.parent;
+    if (parent) return parent.path === '/' ? '' : parent.path;
+    const fromBase = await this.folderFromBaseFilter();
+    if (fromBase !== null) return fromBase;
+    return this.plugin.settings.issueFolder;
+  }
+
+  private async folderFromBaseFilter(): Promise<string | null> {
+    const baseFile = this.baseFile();
+    if (!baseFile) return null;
+    const text = await this.plugin.app.vault.cachedRead(baseFile);
+    return folderFromInFolderFilter(text);
+  }
+
+  /** The `.base` file backing this view — an embedded board's source, or the tab's own file. */
+  private baseFile(): TFile | null {
+    const src = this.root.closest('.internal-embed')?.getAttribute('src');
+    if (src) {
+      const linktext = src.split('#')[0].trim();
+      const resolved = this.plugin.app.metadataCache.getFirstLinkpathDest(linktext, '');
+      if (resolved instanceof TFile) return resolved;
+    }
+    let found: TFile | null = null;
+    this.plugin.app.workspace.iterateAllLeaves((leaf) => {
+      const view = leaf.view as { containerEl?: HTMLElement; file?: TFile };
+      if (!found && view.containerEl?.contains(this.root) && view.file instanceof TFile) found = view.file;
+    });
+    return found;
+  }
+
+  private uniqueCardPath(folder: string, stem: string): string {
+    const prefix = folder ? `${folder}/` : '';
+    for (let suffix = 0; ; suffix += 1) {
+      const path = `${prefix}${stem}${suffix ? ` ${suffix + 1}` : ''}.md`;
+      if (!this.plugin.app.vault.getAbstractFileByPath(path)) return path;
+    }
+  }
+
+  private async ensureFolder(folder: string): Promise<void> {
+    if (!folder || this.plugin.app.vault.getAbstractFileByPath(folder)) return;
+    await this.plugin.app.vault.createFolder(folder).catch(() => undefined);
   }
 
   private newCardContexts(): string[] {

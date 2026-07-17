@@ -11,6 +11,7 @@ export const ISSUE_PROPERTIES = {
   agent: 'vibe-agent',
   model: 'vibe-model',
   effort: 'vibe-effort',
+  session: 'vibe-session',
   parent: 'vibe-parent',
   related: 'vibe-related',
   description: 'vibe-description',
@@ -87,6 +88,7 @@ export interface IssueData {
   agent: AgentKind;
   model: string;
   effort: Effort;
+  session: string;
   parent: string;
   related: string[];
   description: string;
@@ -126,5 +128,7 @@ export interface ObsidianVibeKanbanSettings {
   defaultModel: string;
   defaultEffort: Effort;
   openNewCardInNewWindow: boolean;
+  renderedCardView: boolean;
+  terminalCommand: string;
   knownWorkspaces: string[];
 }

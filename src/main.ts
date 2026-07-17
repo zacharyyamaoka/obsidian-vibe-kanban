@@ -1,17 +1,23 @@
-import { MarkdownView, Notice, Platform, Plugin, TFile, TFolder, WorkspaceLeaf, normalizePath, setIcon } from 'obsidian';
+import { Keymap, MarkdownView, Notice, Platform, Plugin, TFile, TFolder, WorkspaceLeaf, normalizePath, setIcon } from 'obsidian';
 import { VIBE_KANBAN_AI_VIEW_TYPE, VibeKanbanAiView } from './ai-view';
+import { isSessionId, newSessionId, resumePlan, sessionShellCommand, startPlan, terminalArgv } from './agent-session';
 import { VIBE_KANBAN_BASE_VIEW_TYPE, VibeKanbanBasesView } from './bases-board';
 import { inlineBoardEmbed, joinVaultPath, parentFolder, renderVibeKanbanBase, safeBoardName } from './board-template';
-import { asString } from './core';
+import { agentLabel, asString, asStringList, buildIssuePrompt, isAiChatLink, priorityLabel, stripWikiSyntax } from './core';
 import { IssueStore } from './issue-store';
 import { NewBoardModal, NewIssueModal } from './modals';
 import { DEFAULT_SETTINGS, ObsidianVibeKanbanSettingTab } from './settings';
-import { ISSUE_MARKER, ISSUE_PROPERTIES, STATUS_DEFINITIONS, type BoardFilter, type NewBoardInput, type NewIssueInput, type ObsidianVibeKanbanSettings } from './types';
+import { ISSUE_MARKER, ISSUE_PROPERTIES, STATUS_DEFINITIONS, type BoardFilter, type NewBoardInput, type NewIssueInput, type ObsidianVibeKanbanSettings, type OpenTarget } from './types';
 
 type InlineBoard = {
   file: TFile;
   created: boolean;
 };
+
+/** Trim an ISO timestamp to a compact `YYYY-MM-DD HH:MM` for the card footer. */
+function formatCardDate(value: string): string {
+  return value.replace('T', ' ').slice(0, 16).trim();
+}
 
 export default class ObsidianVibeKanbanPlugin extends Plugin {
   settings: ObsidianVibeKanbanSettings = { ...DEFAULT_SETTINGS };
@@ -64,7 +70,7 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
       ]
     });
     this.registerView(VIBE_KANBAN_AI_VIEW_TYPE, (leaf) => new VibeKanbanAiView(leaf, this));
-    this.registerMarkdownPostProcessor((el, context) => this.renderIssueNoteChrome(el, context.sourcePath));
+    this.registerMarkdownPostProcessor((el, context) => this.renderIssueCard(el, context.sourcePath));
     this.addCommand({
       id: 'new-issue',
       name: 'Create standalone Vibe Kanban issue',
@@ -77,6 +83,16 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
         const file = this.app.workspace.getActiveFile();
         if (!file || !this.isIssueFile(file)) return false;
         if (!checking) void this.openAiSession(file);
+        return true;
+      }
+    });
+    this.addCommand({
+      id: 'resume-ai-session',
+      name: 'Resume (or start) the active issue’s AI session',
+      checkCallback: (checking) => {
+        const file = this.app.workspace.getActiveFile();
+        if (!file || !this.isIssueFile(file)) return false;
+        if (!checking) void this.runCardSession(file);
         return true;
       }
     });
@@ -130,10 +146,22 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     await this.saveData(this.settings);
   }
 
-  async openIssue(file: TFile, toSide = this.settings.openNewNotesToSide): Promise<void> {
-    const leaf = this.app.workspace.getLeaf(toSide ? 'split' : false);
+  /**
+   * Open a card note. Defaults to the user's window preference: same window (the
+   * board stays one back-navigation away) unless "open new cards in a new window"
+   * is on. Callers can force a target — a card's Ctrl/Cmd-click passes 'window'.
+   */
+  async openIssue(file: TFile, target?: OpenTarget): Promise<void> {
+    const resolved = target ?? (this.settings.openNewCardInNewWindow ? 'window' : 'same');
+    const leaf = this.leafForTarget(resolved);
     await leaf.openFile(file);
     await this.app.workspace.revealLeaf(leaf);
+  }
+
+  private leafForTarget(target: OpenTarget): WorkspaceLeaf {
+    if (target === 'split') return this.app.workspace.getLeaf('split');
+    if (target === 'window') return this.newBoardLeaf().leaf;
+    return this.app.workspace.getLeaf(false);
   }
 
   /**
@@ -152,6 +180,82 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     await leaf.setViewState({ type: VIBE_KANBAN_AI_VIEW_TYPE, active: true, state: { path: file.path } });
     if (leaf.view instanceof VibeKanbanAiView) await leaf.view.showIssue(file);
     await this.app.workspace.revealLeaf(leaf);
+  }
+
+  /**
+   * The core of the coupling: seamlessly return to the card's AI session — or
+   * start one bound to the card. Resume is inherently agent-specific, so this
+   * routes through the per-agent adapter (`agent-session.ts`). For Claude Code a
+   * session id is pre-generated and stored on the card so `--resume <id>` always
+   * reopens the exact conversation. The interactive session runs in a terminal at
+   * the card's workspace; if no terminal can be spawned, the exact command is
+   * copied so it's never a dead end.
+   */
+  async runCardSession(file: TFile): Promise<{ mode: 'start' | 'resume' } | null> {
+    const issue = await this.store.toIssue(file);
+    let sessionId = issue.session;
+    let mode: 'start' | 'resume' = isSessionId(sessionId) ? 'resume' : 'start';
+
+    if (issue.agent === 'claude-code' && mode === 'start') {
+      // Pre-assign a stable id so this session can be resumed forever after.
+      sessionId = newSessionId();
+      await this.store.update(file, { session: sessionId });
+    }
+
+    const context = {
+      agent: issue.agent,
+      workspace: issue.workspace,
+      sessionId,
+      prompt: mode === 'start' ? buildIssuePrompt(issue) : undefined
+    };
+    const plan = mode === 'resume' ? resumePlan(context) : startPlan(context);
+    if (plan.kind === 'unsupported') {
+      new Notice(plan.reason);
+      return null;
+    }
+
+    const shellCommand = sessionShellCommand(plan);
+    const launched = this.launchInTerminal(shellCommand, plan.cwd);
+    if (!launched) {
+      await this.copyToClipboard(shellCommand);
+      new Notice(`Couldn't open a terminal here. Copied the ${plan.label} ${mode} command — paste it in your terminal.`);
+      return { mode };
+    }
+    new Notice(`${mode === 'resume' ? 'Resumed' : 'Started'} the ${plan.label} session for ${issue.id}.`);
+    if (mode === 'start' && issue.status === 'todo') await this.store.update(file, { status: 'in-progress' });
+    return { mode };
+  }
+
+  private launchInTerminal(shellCommand: string, cwd: string): boolean {
+    if (!Platform.isDesktopApp) return false;
+    // Electron exposes Node's require at runtime; obsidian's types don't ship the
+    // Node builtins, so spawn is typed locally rather than via @types/node.
+    type SpawnChild = { on(event: 'error', callback: (error: unknown) => void): void; unref(): void };
+    type ChildProcessModule = {
+      spawn(command: string, args: string[], options: { cwd?: string; detached?: boolean; stdio?: string }): SpawnChild;
+    };
+    const nodeRequire = (window as unknown as { require?: (module: string) => unknown }).require;
+    if (!nodeRequire) return false;
+    try {
+      const childProcess = nodeRequire('child_process') as ChildProcessModule;
+      const { program, args } = terminalArgv(shellCommand, cwd, this.settings.terminalCommand);
+      if (!program) return false;
+      const child = childProcess.spawn(program, args, { cwd: cwd || undefined, detached: true, stdio: 'ignore' });
+      child.on('error', (error: unknown) => console.error('Obsidian Vibe Kanban could not launch a terminal', error));
+      child.unref();
+      return true;
+    } catch (error) {
+      console.error('Obsidian Vibe Kanban terminal launch failed', error);
+      return false;
+    }
+  }
+
+  private async copyToClipboard(text: string): Promise<void> {
+    try {
+      await navigator.clipboard?.writeText(text);
+    } catch (error) {
+      console.error('Obsidian Vibe Kanban clipboard write failed', error);
+    }
   }
 
   isIssueFile(file: TFile): boolean {
@@ -315,45 +419,223 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     };
   }
 
-  private renderIssueNoteChrome(el: HTMLElement, sourcePath: string): void {
-    // An issue necessarily has frontmatter. Restrict the chrome to that rendered
-    // frontmatter block so markdown postprocessors for body paragraphs cannot add it twice.
+  /**
+   * Turn an issue note's Reading view into a "pretty" Vibe Kanban card: hide the
+   * raw Properties list and render only the fields that matter (status, priority,
+   * workspace, agent, contexts) as clean pills, plus an AI-session panel and a
+   * link back to the associated AI chats. The plain YAML stays one click away via
+   * the inline "Properties" toggle and "View source". Editing/Source modes are
+   * untouched, so the note is still an ordinary Markdown file.
+   */
+  private renderIssueCard(el: HTMLElement, sourcePath: string): void {
+    if (!this.settings.renderedCardView) return;
+    // An issue necessarily has frontmatter. Restrict the render to that rendered
+    // frontmatter block so body-paragraph postprocessors cannot add it twice.
     if (!el.classList.contains('mod-frontmatter')) return;
+    // Only the note's own Reading view — never an inline embed or Live Preview,
+    // where the editable Properties widget must stay intact.
+    const reading = el.closest('.markdown-reading-view');
+    if (!reading) return;
     const file = this.app.vault.getAbstractFileByPath(sourcePath);
     if (!(file instanceof TFile)) return;
-    const preview = el.closest('.markdown-preview-view');
-    if (preview?.querySelector('.ovk-note-chrome') || el.querySelector(':scope > .ovk-note-chrome')) return;
+    if (reading.querySelector('.ovk-card-render') || el.querySelector(':scope > .ovk-card-render')) return;
     const frontmatter = this.app.metadataCache.getFileCache(file)?.frontmatter as Record<string, unknown> | undefined;
     if (asString(frontmatter?.[ISSUE_PROPERTIES.marker]).toLowerCase() !== ISSUE_MARKER) return;
 
-    const chrome = document.createElement('section');
-    chrome.addClass('ovk-note-chrome');
-    chrome.setAttr('aria-label', 'Vibe Kanban issue controls');
-    const identity = chrome.createDiv({ cls: 'ovk-note-identity' });
-    identity.createSpan({ cls: 'ovk-issue-id', text: asString(frontmatter?.[ISSUE_PROPERTIES.id], file.basename) });
-    identity.createSpan({ cls: 'ovk-note-title', text: file.basename });
+    // Flagging the frontmatter block lets CSS hide the native property list while
+    // keeping our card; the "Properties" toggle flips `ovk-show-properties`.
+    el.addClass('ovk-issue-frontmatter');
 
-    const metadata = chrome.createDiv({ cls: 'ovk-note-metadata' });
-    const status = asString(frontmatter?.[ISSUE_PROPERTIES.status], 'todo');
-    const statusLabel = STATUS_DEFINITIONS.find((definition) => definition.id === status)?.label ?? status;
-    metadata.createSpan({ cls: 'ovk-note-chip', text: statusLabel });
-    const priority = asString(frontmatter?.[ISSUE_PROPERTIES.priority], 'none');
-    if (priority !== 'none') metadata.createSpan({ cls: 'ovk-note-chip', text: `${priority} priority` });
-    const agent = asString(frontmatter?.[ISSUE_PROPERTIES.agent]);
-    if (agent) metadata.createSpan({ cls: 'ovk-note-chip', text: agent === 'claude-code' ? 'Claude Code' : agent });
-    const effort = asString(frontmatter?.[ISSUE_PROPERTIES.effort]);
-    if (effort) metadata.createSpan({ cls: 'ovk-note-chip', text: effort });
+    const card = document.createElement('section');
+    card.addClass('ovk-card-render');
+    card.setAttr('aria-label', 'Vibe Kanban card');
 
-    const controls = chrome.createDiv({ cls: 'ovk-note-actions' });
-    const aiButton = controls.createEl('button', { cls: 'ovk-note-ai' });
-    aiButton.type = 'button';
-    setIcon(aiButton.createSpan({ cls: 'ovk-note-ai-icon' }), 'bot');
-    aiButton.createSpan({ text: 'AI session' });
-    aiButton.onclick = () => void this.openAiSession(file);
-    const sourceButton = controls.createEl('button', { cls: 'ovk-note-source', text: 'View source' });
-    sourceButton.type = 'button';
+    // — top bar: copyable issue id + escape hatches to the raw note —
+    const top = card.createDiv({ cls: 'ovk-render-top' });
+    const idButton = top.createEl('button', { cls: 'ovk-render-id', attr: { type: 'button', title: 'Copy a link to this card' } });
+    idButton.createSpan({ cls: 'ovk-render-id-text', text: asString(frontmatter?.[ISSUE_PROPERTIES.id], file.basename) });
+    setIcon(idButton.createSpan({ cls: 'ovk-render-id-icon' }), 'link');
+    idButton.onclick = () => void this.copyCardLink(file);
+
+    const actions = top.createDiv({ cls: 'ovk-render-top-actions' });
+    const propsButton = actions.createEl('button', { cls: 'ovk-render-chip-button', attr: { type: 'button', 'aria-pressed': 'false' } });
+    setIcon(propsButton.createSpan({ cls: 'ovk-render-chip-icon' }), 'list');
+    propsButton.createSpan({ text: 'Properties' });
+    propsButton.onclick = () => {
+      const shown = el.classList.toggle('ovk-show-properties');
+      propsButton.setAttr('aria-pressed', shown ? 'true' : 'false');
+      propsButton.toggleClass('is-active', shown);
+    };
+    const sourceButton = actions.createEl('button', { cls: 'ovk-render-chip-button', attr: { type: 'button' } });
+    setIcon(sourceButton.createSpan({ cls: 'ovk-render-chip-icon' }), 'code');
+    sourceButton.createSpan({ text: 'View source' });
     sourceButton.onclick = () => void this.openInSource(file);
-    el.prepend(chrome);
+
+    // — pills: the properties that actually matter, re-rendered clearly —
+    const pills = card.createDiv({ cls: 'ovk-render-pills' });
+    const status = asString(frontmatter?.[ISSUE_PROPERTIES.status], 'todo');
+    const statusDef = STATUS_DEFINITIONS.find((definition) => definition.id === status);
+    const statusPill = pills.createDiv({ cls: 'ovk-render-pill' });
+    statusPill.createSpan({ cls: 'ovk-status-dot', attr: { style: `--ovk-status-color: ${statusDef?.color ?? 'var(--interactive-accent)'}` } });
+    statusPill.createSpan({ text: statusDef?.label ?? status });
+
+    const priority = asString(frontmatter?.[ISSUE_PROPERTIES.priority], 'none');
+    if (priority !== 'none') {
+      const priorityPill = pills.createDiv({ cls: 'ovk-render-pill' });
+      priorityPill.createSpan({ cls: `ovk-priority-marker is-${priority}` });
+      priorityPill.createSpan({ text: `${priorityLabel(priority)} priority` });
+    }
+
+    const workspace = asString(frontmatter?.[ISSUE_PROPERTIES.workspace]);
+    if (workspace) {
+      const workspacePill = pills.createDiv({ cls: 'ovk-render-pill ovk-render-pill-mono', attr: { title: workspace } });
+      setIcon(workspacePill.createSpan({ cls: 'ovk-render-pill-icon' }), 'folder');
+      workspacePill.createSpan({ text: workspace });
+    }
+
+    const agentBits = [
+      agentLabel(asString(frontmatter?.[ISSUE_PROPERTIES.agent], 'claude-code')),
+      asString(frontmatter?.[ISSUE_PROPERTIES.model]),
+      asString(frontmatter?.[ISSUE_PROPERTIES.effort])
+    ].filter(Boolean).join(' · ');
+    const agentPill = pills.createDiv({ cls: 'ovk-render-pill' });
+    setIcon(agentPill.createSpan({ cls: 'ovk-render-pill-icon' }), 'bot');
+    agentPill.createSpan({ text: agentBits });
+
+    // — contexts + tags —
+    const contexts = asStringList(frontmatter?.[ISSUE_PROPERTIES.contexts]);
+    const tags = asStringList(frontmatter?.tags).map((tag) => tag.replace(/^#/, ''));
+    if (contexts.length || tags.length) {
+      const relations = card.createDiv({ cls: 'ovk-render-contexts' });
+      for (const context of contexts) this.appendContextLink(relations, context, sourcePath);
+      for (const tag of tags) relations.createSpan({ cls: 'ovk-render-tag', text: `#${tag}` });
+    }
+
+    // — AI session panel (placeholder for the native AI view) —
+    this.renderCardAiPanel(card, file);
+
+    // — faint provenance footer —
+    const created = asString(frontmatter?.[ISSUE_PROPERTIES.created]);
+    const modified = asString(frontmatter?.[ISSUE_PROPERTIES.modified]);
+    if (created || modified) {
+      const footer = card.createDiv({ cls: 'ovk-render-foot' });
+      const parts: string[] = [];
+      if (created) parts.push(`Created ${formatCardDate(created)}`);
+      if (modified) parts.push(`Updated ${formatCardDate(modified)}`);
+      footer.setText(parts.join('  ·  '));
+    }
+
+    el.prepend(card);
+  }
+
+  /**
+   * The AI-session panel on the rendered card. Vibe Kanban ships no AI, so this is
+   * the seam to a bring-your-own agent: it opens the right-sidebar dock, copies an
+   * agent-ready prompt, and links out to the card's associated AI chats. It is a
+   * deliberate placeholder until the native in-app AI view is built.
+   */
+  private renderCardAiPanel(card: HTMLElement, file: TFile): void {
+    const panel = card.createDiv({ cls: 'ovk-render-ai' });
+    const head = panel.createDiv({ cls: 'ovk-render-ai-head' });
+    const heading = head.createDiv({ cls: 'ovk-render-ai-title' });
+    setIcon(heading.createSpan({ cls: 'ovk-render-ai-icon' }), 'bot');
+    heading.createSpan({ text: 'AI session' });
+    head.createSpan({ cls: 'ovk-render-ai-tag', text: 'Placeholder · native view TBD' });
+
+    const actions = panel.createDiv({ cls: 'ovk-render-ai-actions' });
+    const openButton = actions.createEl('button', { cls: 'ovk-render-ai-button ovk-render-ai-primary', attr: { type: 'button' } });
+    setIcon(openButton.createSpan({ cls: 'ovk-render-ai-button-icon' }), 'messages-square');
+    openButton.createSpan({ text: 'Continue chat' });
+    openButton.onclick = () => void this.openAiSession(file);
+
+    const copyButton = actions.createEl('button', { cls: 'ovk-render-ai-button', attr: { type: 'button' } });
+    setIcon(copyButton.createSpan({ cls: 'ovk-render-ai-button-icon' }), 'clipboard-copy');
+    copyButton.createSpan({ text: 'Copy agent prompt' });
+    copyButton.onclick = () => void this.copyIssuePrompt(file);
+
+    const chats = this.collectChatLinks(file);
+    const list = panel.createDiv({ cls: 'ovk-render-ai-chats' });
+    if (chats.length) {
+      list.createSpan({ cls: 'ovk-render-ai-chats-label', text: 'Linked chats' });
+      for (const chat of chats) {
+        const link = list.createEl('a', { cls: 'ovk-render-chat internal-link', attr: { href: chat.file.path } });
+        link.dataset.href = chat.file.path;
+        setIcon(link.createSpan({ cls: 'ovk-render-chat-icon' }), 'message-square');
+        link.createSpan({ text: chat.text });
+        link.onclick = (event) => {
+          event.preventDefault();
+          void this.app.workspace.openLinkText(chat.file.path, file.path, Keymap.isModEvent(event));
+        };
+      }
+    } else {
+      list.createSpan({ cls: 'ovk-render-ai-empty', text: 'No linked AI chats yet — link a [[… (CHAT)]] transcript or open a session.' });
+    }
+  }
+
+  private appendContextLink(parent: HTMLElement, raw: string, sourcePath: string): void {
+    const linktext = stripWikiSyntax(raw);
+    if (!linktext) return;
+    const link = parent.createEl('a', { cls: 'ovk-render-context internal-link', text: linktext, attr: { href: linktext } });
+    link.dataset.href = linktext;
+    link.onclick = (event) => {
+      event.preventDefault();
+      void this.app.workspace.openLinkText(linktext, sourcePath, Keymap.isModEvent(event));
+    };
+  }
+
+  /** The card's associated AI chats — links that resolve to `(CHAT)` transcripts. */
+  private collectChatLinks(file: TFile): { text: string; file: TFile }[] {
+    const cache = this.app.metadataCache.getFileCache(file);
+    const linktexts: string[] = [];
+    const seenLink = new Set<string>();
+    for (const link of [...(cache?.frontmatterLinks ?? []), ...(cache?.links ?? [])]) {
+      const linktext = asString(link.link);
+      if (linktext && !seenLink.has(linktext)) {
+        seenLink.add(linktext);
+        linktexts.push(linktext);
+      }
+    }
+    const chats: { text: string; file: TFile }[] = [];
+    const seenPath = new Set<string>();
+    for (const linktext of linktexts) {
+      const target = linktext.split('#')[0].split('|')[0].trim();
+      const dest = this.app.metadataCache.getFirstLinkpathDest(target, file.path);
+      if (!(dest instanceof TFile) || dest.path === file.path || seenPath.has(dest.path)) continue;
+      if (!isAiChatLink({ basename: dest.basename, path: dest.path })) continue;
+      seenPath.add(dest.path);
+      chats.push({ text: dest.basename, file: dest });
+    }
+    return chats;
+  }
+
+  private async copyCardLink(file: TFile): Promise<void> {
+    const linktext = `[[${file.basename}]]`;
+    if (!navigator.clipboard) {
+      new Notice('Clipboard access is unavailable in this Obsidian window.');
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(linktext);
+      new Notice(`Copied ${linktext}`);
+    } catch (error) {
+      console.error('Obsidian Vibe Kanban could not copy the card link', error);
+      new Notice('Could not copy the card link.');
+    }
+  }
+
+  private async copyIssuePrompt(file: TFile): Promise<void> {
+    if (!navigator.clipboard) {
+      new Notice('Clipboard access is unavailable in this Obsidian window.');
+      return;
+    }
+    const issue = await this.store.toIssue(file);
+    try {
+      await navigator.clipboard.writeText(buildIssuePrompt(issue));
+      new Notice(`Copied an agent-ready prompt for ${issue.id}.`);
+    } catch (error) {
+      console.error('Obsidian Vibe Kanban could not copy the prompt', error);
+      new Notice('Could not copy the prompt.');
+    }
   }
 
   async openInSource(file: TFile): Promise<void> {

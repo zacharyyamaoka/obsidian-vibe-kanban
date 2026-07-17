@@ -58,6 +58,7 @@ export class IssueStore {
       agent: (asString(propertyValue(frontmatter, ISSUE_PROPERTIES.agent), 'claude-code') || 'claude-code') as AgentKind,
       model: asString(propertyValue(frontmatter, ISSUE_PROPERTIES.model), 'default'),
       effort: (asString(propertyValue(frontmatter, ISSUE_PROPERTIES.effort), 'high') || 'high') as Effort,
+      session: asString(propertyValue(frontmatter, ISSUE_PROPERTIES.session)),
       parent: asString(propertyValue(frontmatter, ISSUE_PROPERTIES.parent)),
       related: asStringList(propertyValue(frontmatter, ISSUE_PROPERTIES.related)),
       description: asString(propertyValue(frontmatter, ISSUE_PROPERTIES.description)),
@@ -140,7 +141,7 @@ export class IssueStore {
     });
   }
 
-  async update(file: TFile, patch: Partial<Pick<IssueData, 'status' | 'priority' | 'order' | 'contexts' | 'workspace' | 'agent' | 'model' | 'effort' | 'parent' | 'related'>>): Promise<void> {
+  async update(file: TFile, patch: Partial<Pick<IssueData, 'status' | 'priority' | 'order' | 'contexts' | 'workspace' | 'agent' | 'model' | 'effort' | 'session' | 'parent' | 'related'>>): Promise<void> {
     await this.app.fileManager.processFrontMatter(file, (frontmatter) => {
       for (const [key, value] of Object.entries(patch)) {
         const property = ISSUE_PROPERTIES[key as keyof typeof ISSUE_PROPERTIES];

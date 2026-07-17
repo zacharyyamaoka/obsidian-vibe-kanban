@@ -195,6 +195,30 @@ export function agentLabel(agent: string): string {
   return AGENT_LABELS[agent] ?? (agent || 'Manual');
 }
 
+const PRIORITY_LABELS: Record<string, string> = {
+  none: 'No priority',
+  urgent: 'Urgent',
+  high: 'High',
+  medium: 'Medium',
+  low: 'Low'
+};
+
+export function priorityLabel(priority: string): string {
+  return PRIORITY_LABELS[priority] ?? 'No priority';
+}
+
+/**
+ * True when a linked note is an AI chat transcript. This is the seam the rendered
+ * card uses to surface "associated AI chats": a link resolves to a chat when its
+ * basename ends with a `(CHAT)` tag (the vault's transcript convention) or it
+ * lives under a `Chats/` folder. Pure so the detection is unit-tested.
+ */
+export function isAiChatLink(target: { basename: string; path: string }): boolean {
+  const base = target.basename.trim().toLowerCase();
+  const path = target.path.trim().toLowerCase();
+  return /\(chat\)\s*$/.test(base) || /(^|\/)chats?(\/|$)/.test(path);
+}
+
 /**
  * The card-as-contract protocol block. This is the seam that links the board to a
  * bring-your-own AI session: Vibe Kanban ships no AI, so the note itself carries

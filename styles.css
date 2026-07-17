@@ -393,10 +393,16 @@
 }
 
 .ovk-card:hover,
-.ovk-card:focus-visible,
-.ovk-card.is-selected {
+.ovk-card:focus-visible {
   border-color: color-mix(in srgb, var(--interactive-accent) 58%, var(--ovk-border));
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--interactive-accent) 18%, transparent);
+}
+
+/* Persistent selection (single click). One calm accent, a touch stronger than
+   hover, so the picked card stays visible while dragging or double-clicking to open. */
+.ovk-card.is-selected {
+  border-color: var(--interactive-accent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--interactive-accent) 40%, transparent);
 }
 
 .ovk-card.is-dragging {
@@ -717,95 +723,312 @@
   text-align: center;
 }
 
-.ovk-note-chrome {
+/* ── Rendered "pretty mode" card (Reading view) ───────────────────────────── */
+/* Hide the raw property list for an issue note; the card renders in its place.
+   The inline "Properties" toggle re-reveals the native list below the card. */
+.markdown-reading-view .ovk-issue-frontmatter:not(.ovk-show-properties) > :not(.ovk-card-render) {
+  display: none;
+}
+
+.markdown-reading-view .ovk-issue-frontmatter.ovk-show-properties > .metadata-container {
+  margin-top: 12px;
+}
+
+.ovk-card-render {
   --ovk-border: var(--background-modifier-border);
   --ovk-muted: var(--text-muted);
   --ovk-faint: var(--text-faint);
   --ovk-hover: var(--background-modifier-hover);
   display: flex;
-  align-items: center;
-  gap: 10px;
-  margin: 0 0 1.1em;
-  padding: 10px 12px;
+  flex-direction: column;
+  gap: 12px;
+  margin: 0 0 1.4em;
+  padding: 15px 16px 14px;
   border: 1px solid var(--ovk-border);
-  border-radius: 9px;
+  border-radius: 12px;
   background: color-mix(in srgb, var(--background-primary) 90%, var(--background-secondary));
   font-family: var(--font-interface);
   font-size: var(--font-ui-small);
 }
 
-.ovk-note-identity,
-.ovk-note-metadata {
+.ovk-render-top {
   display: flex;
-  min-width: 0;
   align-items: center;
-  gap: 7px;
+  gap: 10px;
 }
 
-.ovk-note-title {
-  overflow: hidden;
-  color: var(--text-normal);
-  font-weight: 600;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.ovk-note-metadata {
-  flex: 1 1 auto;
-  flex-wrap: wrap;
-}
-
-.ovk-note-chip {
-  padding: 2px 6px;
-  border-radius: 4px;
+.ovk-render-id {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border: 1px solid var(--ovk-border);
+  border-radius: 6px;
   color: var(--ovk-muted);
-  background: var(--background-secondary);
-  font-size: calc(var(--font-ui-smaller) - 1px);
-  white-space: nowrap;
+  background: var(--background-primary);
+  font-size: var(--font-ui-smaller);
+  font-variant-numeric: tabular-nums;
+  cursor: var(--cursor);
 }
 
-.ovk-note-actions {
+.ovk-render-id:hover {
+  color: var(--text-normal);
+  background: var(--ovk-hover);
+}
+
+.ovk-render-id-icon {
+  display: inline-flex;
+  color: var(--ovk-faint);
+}
+
+.ovk-render-id-icon svg {
+  width: 13px;
+  height: 13px;
+}
+
+.ovk-render-top-actions {
   display: flex;
   gap: 6px;
   margin-left: auto;
 }
 
-.ovk-note-ai,
-.ovk-note-source {
+.ovk-render-chip-button {
   display: inline-flex;
   align-items: center;
   gap: 5px;
   min-height: 28px;
-  padding: 0 8px;
+  padding: 0 9px;
   border: 1px solid var(--ovk-border);
   border-radius: 6px;
-  color: var(--text-normal);
+  color: var(--ovk-muted);
   background: var(--background-primary);
   font-size: var(--font-ui-smaller);
   cursor: var(--cursor);
   white-space: nowrap;
 }
 
-.ovk-note-ai {
-  color: var(--interactive-accent);
-  border-color: color-mix(in srgb, var(--interactive-accent) 42%, var(--ovk-border));
+.ovk-render-chip-button:hover {
+  color: var(--text-normal);
+  background: var(--ovk-hover);
 }
 
-.ovk-note-ai-icon {
+.ovk-render-chip-button.is-active {
+  color: var(--text-normal);
+  border-color: color-mix(in srgb, var(--interactive-accent) 42%, var(--ovk-border));
+  background: color-mix(in srgb, var(--interactive-accent) 10%, var(--background-primary));
+}
+
+.ovk-render-chip-icon {
   display: inline-flex;
 }
 
-.ovk-note-ai-icon svg {
+.ovk-render-chip-icon svg {
+  width: 14px;
+  height: 14px;
+}
+
+.ovk-render-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.ovk-render-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 4px 9px;
+  border: 1px solid var(--ovk-border);
+  border-radius: 7px;
+  color: var(--text-normal);
+  background: var(--background-primary);
+  font-size: var(--font-ui-smaller);
+  white-space: nowrap;
+}
+
+.ovk-render-pill-icon {
+  display: inline-flex;
+  color: var(--ovk-muted);
+}
+
+.ovk-render-pill-icon svg {
+  width: 13px;
+  height: 13px;
+}
+
+.ovk-render-pill-mono {
+  overflow: hidden;
+  font-family: var(--font-monospace);
+}
+
+.ovk-render-pill-mono span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ovk-render-contexts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.ovk-render-context {
+  padding: 2px 8px;
+  border-radius: 20px;
+  color: var(--text-accent);
+  background: color-mix(in srgb, var(--interactive-accent) 12%, var(--background-primary));
+  font-size: var(--font-ui-smaller);
+  text-decoration: none;
+  cursor: var(--cursor);
+}
+
+.ovk-render-context:hover {
+  text-decoration: underline;
+}
+
+.ovk-render-tag {
+  padding: 2px 7px;
+  border-radius: 4px;
+  color: var(--ovk-muted);
+  background: var(--background-secondary);
+  font-size: calc(var(--font-ui-smaller) - 1px);
+}
+
+/* AI-session panel — the seam to a bring-your-own agent (placeholder view). */
+.ovk-render-ai {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 12px;
+  border: 1px solid var(--ovk-border);
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--background-secondary) 45%, var(--background-primary));
+}
+
+.ovk-render-ai-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ovk-render-ai-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-normal);
+  font-weight: 600;
+}
+
+.ovk-render-ai-icon {
+  display: inline-flex;
+  color: var(--interactive-accent);
+}
+
+.ovk-render-ai-icon svg {
   width: 15px;
   height: 15px;
 }
 
-.ovk-note-ai:hover {
-  background: color-mix(in srgb, var(--interactive-accent) 12%, var(--background-primary));
+.ovk-render-ai-tag {
+  margin-left: auto;
+  color: var(--ovk-faint);
+  font-size: calc(var(--font-ui-smaller) - 1px);
 }
 
-.ovk-note-source:hover {
+.ovk-render-ai-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.ovk-render-ai-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 0 11px;
+  border: 1px solid var(--ovk-border);
+  border-radius: 6px;
+  color: var(--text-normal);
+  background: var(--background-primary);
+  font-size: var(--font-ui-smaller);
+  cursor: var(--cursor);
+}
+
+.ovk-render-ai-button:hover {
   background: var(--ovk-hover);
+}
+
+.ovk-render-ai-primary {
+  color: var(--text-on-accent);
+  background: var(--interactive-accent);
+  border-color: var(--interactive-accent);
+}
+
+.ovk-render-ai-primary:hover {
+  background: var(--interactive-accent-hover);
+}
+
+.ovk-render-ai-button-icon {
+  display: inline-flex;
+}
+
+.ovk-render-ai-button-icon svg {
+  width: 15px;
+  height: 15px;
+}
+
+.ovk-render-ai-chats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.ovk-render-ai-chats-label {
+  color: var(--ovk-muted);
+  font-size: var(--font-ui-smaller);
+  font-weight: 600;
+}
+
+.ovk-render-chat {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 5px;
+  color: var(--text-accent);
+  background: var(--background-primary);
+  font-size: var(--font-ui-smaller);
+  text-decoration: none;
+  cursor: var(--cursor);
+}
+
+.ovk-render-chat:hover {
+  background: var(--ovk-hover);
+}
+
+.ovk-render-chat-icon {
+  display: inline-flex;
+}
+
+.ovk-render-chat-icon svg {
+  width: 13px;
+  height: 13px;
+}
+
+.ovk-render-ai-empty {
+  color: var(--ovk-faint);
+  font-size: var(--font-ui-smaller);
+  line-height: 1.5;
+}
+
+.ovk-render-foot {
+  color: var(--ovk-faint);
+  font-size: calc(var(--font-ui-smaller) - 1px);
+  font-variant-numeric: tabular-nums;
 }
 
 @media (max-width: 900px) {
@@ -854,12 +1077,11 @@
     grid-template-columns: 1fr;
   }
 
-  .ovk-note-chrome {
-    align-items: flex-start;
+  .ovk-render-top {
     flex-wrap: wrap;
   }
 
-  .ovk-note-actions {
+  .ovk-render-top-actions {
     margin-left: 0;
   }
 }

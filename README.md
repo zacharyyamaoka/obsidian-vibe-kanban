@@ -64,23 +64,25 @@ Other notes (`.md`) and Bases (`.base`) are never used as a preview — they are
 ## Interaction model
 
 - Base toolbar controls provide the authoritative filter, search, sort, grouping, and multiple-view workflow.
-- Click a card to open its ordinary Markdown note, with normal modifier-key pane behavior—there is no in-board inspector.
-- Reading view adds a compact issue header above the normal note body. **View source** switches back to plain YAML and Markdown.
+- **Single-click selects** a card (so you can drag or act on it) without navigating; **double-click opens** its ordinary Markdown note in the same window, so the back arrow returns you to the board; **Ctrl/Cmd-click opens** it in a separate window. There is no in-board inspector.
+- **Rendered card ("pretty mode").** In Reading view an issue note draws a clean, Vibe Kanban-style card in place of the raw property list: an ID chip (click to copy a `[[wikilink]]`), status/priority/workspace/agent pills, clickable contexts and `#tags`, an **AI session** panel, and a *Created/Updated* footer — then the normal note body. Nothing is hidden: the **Properties** button re-reveals Obsidian's native, editable property list inline, and **View source** opens plain YAML + Markdown. Live Preview and Source are untouched. Turn the whole thing off with **Settings → Obsidian Vibe Kanban → Rendered card view**.
+- The card's AI panel surfaces any linked `(CHAT)` transcript as a chip (quick jump to the associated chat) and a **Continue chat** button that opens the AI dock — a placeholder seam until the native AI view lands.
 - Dragging updates the configured frontmatter status property. Rank/order updates are deliberately enabled only when the Base explicitly sorts by that order property.
-- **New issue** remains in the board header, and each column has a compact top-edge `+` action—no bottom-of-stack control to hunt for. Both use Obsidian’s native Base creation flow, so folder/template behavior stays inside the ecosystem. The view adds issue metadata and context defaults in the frontmatter processor.
+- **New issue** remains in the board header, and each column has a compact top-edge `+` action—no bottom-of-stack control to hunt for. Creating a card writes a clean issue note directly into the Base’s folder (resolved from existing cards, or the Base’s `file.inFolder(...)` scope for an empty board) and opens it — no centered “new note” popover. By default it opens in the same window; toggle **Settings → Obsidian Vibe Kanban → Open new cards in a new window** to open each new card in its own window instead.
 - Record workspace, agent, model, and effort alongside the issue; the board still does not silently launch a CLI.
 
 The former fenced `vibe-kanban` block and standalone board tab are intentionally not the primary UI anymore. Existing card notes and their YAML schema remain compatible.
 
-## AI session dock (bring your own AI)
+## AI sessions (manage and resume)
 
-Vibe Kanban is deliberately **AI-agnostic** — it bundles no model. Its value is the context substrate and the agent-handoff protocol; the AI is whatever you plug in (a CLI like Claude Code or Codex today, an in-app copilot later). The card note is the contract between them.
+Vibe Kanban's headline job is **managing AI sessions** and letting you **seamlessly return** to the one for a card. That is inherently coupled to the specific AI — you resume a Claude Code session differently from a Codex one — so each agent has a small first-class adapter (`agent-session.ts`) behind one *start / resume* verb. Several agents coexist; no single model is bundled or hard-wired.
 
-- Every card has a small **AI** button (footer), the issue note's Reading-view header has an **AI session** button beside **View source**, and the Command Palette exposes **Open AI session for the active issue** (assignable in **Settings → Hotkeys**).
-- All three reveal one **right-sidebar dock** loaded with that card — the seamless card ⇄ session switch. The dock shows the card's context strip, fire-and-forget **Set status** controls (for the "check the cards in review" loop), and the exact **context the AI receives**.
-- That context is a deterministic brief (`buildIssuePrompt` in `core.ts`): identity, card facts, and a **protocol** section telling any agent it is working a Kanban card and to write back `vibe-status`, a one-line `vibe-description`, and a `vibe-preview`. **Copy agent prompt** puts it on the clipboard for a CLI; a future copilot can render into the same dock.
+- **The card owns a resumable session.** The first time you start a Claude Code session from a card, a session id is generated and stored in `vibe-session`, and the agent is launched with `claude --session-id <id>`. After that, **Resume session** always reopens that exact conversation with `claude --resume <id>` in the card's `vibe-workspace`. Codex resumes with `codex resume <id>` (or `--last`).
+- **One button, three places.** Every card has a small **AI** button (footer), the issue note's Reading-view header has an **AI session** button, and the Command Palette has **Open AI session for the active issue** and **Resume (or start) the active issue's AI session** (assignable in **Settings → Hotkeys**). The dock's primary action is **Resume session** (or **Start session** when the card is not yet bound).
+- **The dock** shows the card's context strip (status · agent/model/effort · workspace · a session chip when bound), fire-and-forget **Set status** controls (the "check the cards in review" loop), and the exact **context the AI receives** — a deterministic brief (`buildIssuePrompt` in `core.ts`) whose **protocol** section tells the agent to write back `vibe-status`, a one-line `vibe-description`, and a `vibe-preview`. **Copy prompt** is the fallback for a cloud/other agent.
+- **How the session opens.** On desktop the interactive session runs in a terminal at the workspace (Linux default: `gnome-terminal`; set a `{cmd}`/`{cwd}` template under **Settings → Obsidian Vibe Kanban → Terminal command** for another terminal or platform). If a terminal can't be spawned, the exact `cd <workspace> && claude --resume <id>` command is copied to the clipboard — never a dead end.
 
-No AI runs from the board itself. Opening a session never launches a process or grants repository access — it only surfaces context. This keeps the runner an explicit, opt-in extension seam (the project brief marks the *engine* choice TBD) while the link between a card and its session is real today.
+Starting a session launches a process in the card's workspace (that is the point); resuming never starts a second one. The **engine** stays bring-your-own — the plugin drives your installed CLI rather than embedding a model — but the *link* between a card and its live, resumable session is real: verified end-to-end (start-by-id then resume-by-id round-trips against a real Claude Code session on disk).
 
 ## Develop and validate
 

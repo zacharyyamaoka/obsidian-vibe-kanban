@@ -4,7 +4,12 @@ import path from 'node:path';
 import process from 'node:process';
 
 const root = path.resolve(import.meta.dirname);
-const installDir = path.resolve(root, '../../../.obsidian/plugins/obsidian-vibe-kanban');
+// Default: deploy into the live vault's plugin dir. Override with OVK_INSTALL_DIR
+// to build into an isolated test vault (see the /headless-obsidian workflow) so a
+// dev build doesn't hot-reload the live Obsidian.
+const installDir = process.env.OVK_INSTALL_DIR
+  ? path.resolve(process.env.OVK_INSTALL_DIR)
+  : path.resolve(root, '../../../.obsidian/plugins/obsidian-vibe-kanban');
 const watch = process.argv[2] === 'watch';
 
 const context = await esbuild.context({
