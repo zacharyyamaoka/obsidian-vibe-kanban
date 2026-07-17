@@ -139,6 +139,14 @@ export class VibeKanbanBasesView extends BasesView {
       const embed = this.root.closest('.internal-embed') as HTMLElement | null;
       const leaf = this.root.closest('.workspace-leaf-content') as HTMLElement | null;
       if (!embed || !baseView || !viewContent) { reset(); return; }
+      // Live Preview (CM6): the editor's `.cm-scroller` has `overflow-x: auto`,
+      // which clips any content positioned left of the readable-line column —
+      // and CSS coerces `overflow-x: visible` back to auto while `overflow-y`
+      // scrolls, so it can't be un-clipped without breaking editor scrolling.
+      // A centered pane-width breakout therefore loses its left columns there.
+      // So only break out in Reading view; in Live Preview keep the board at the
+      // text-column width and let its own columns scroll horizontally inside.
+      if (this.root.closest('.cm-editor')) { reset(); return; }
       const availableWidth = Math.min(viewContent.clientWidth, leaf?.clientWidth ?? viewContent.clientWidth);
       if (!availableWidth) return;
       // `.cm-content > *` owns margins in Live Preview, so a negative margin gets
@@ -153,9 +161,20 @@ export class VibeKanbanBasesView extends BasesView {
       clearStyle(baseView, 'max-width');
       setStyle(baseView, 'overflow', 'visible');
       this.root.addClass('ovk-wide-embed');
-      setStyle(this.root, 'width', `${Math.min(1540, Math.max(1, availableWidth - 36))}px`);
+      const width = Math.min(1540, Math.max(1, availableWidth - 32));
+      setStyle(this.root, 'width', `${width}px`);
       setStyle(this.root, 'max-width', 'none');
+      // Center in the PANE from measured geometry. Reading view and Live Preview
+      // give the embed different containing blocks (reading-width sizer vs. the
+      // full-width `.cm-content`), so a CSS `translateX(-50%)` — which centers in
+      // the containing block — mis-centers Live Preview at wide widths (columns
+      // clip off the left edge). Setting margin-left from the real pane rect is
+      // correct in both. Clear it first so `naturalLeft` is the un-shifted origin.
       clearStyle(this.root, 'margin-left');
+      const paneLeft = viewContent.getBoundingClientRect().left;
+      const naturalLeft = this.root.getBoundingClientRect().left - paneLeft;
+      const targetLeft = Math.max(0, (availableWidth - width) / 2);
+      setStyle(this.root, 'margin-left', `${Math.round(targetLeft - naturalLeft)}px`);
     };
     apply();
     // Self-heal across the async attach: retry on the next frames so a late DOM

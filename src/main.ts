@@ -1,4 +1,5 @@
 import { Keymap, MarkdownView, Notice, Platform, Plugin, TFile, TFolder, WorkspaceLeaf, normalizePath, setIcon } from 'obsidian';
+import { VIBE_KANBAN_AGENT_VIEW_TYPE, VibeKanbanAgentView } from './agent-chat-view';
 import { VIBE_KANBAN_AI_VIEW_TYPE, VibeKanbanAiView } from './ai-view';
 import { isSessionId, newSessionId, resumePlan, sessionShellCommand, startPlan, terminalArgv } from './agent-session';
 import { VIBE_KANBAN_BASE_VIEW_TYPE, VibeKanbanBasesView } from './bases-board';
@@ -70,6 +71,8 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
       ]
     });
     this.registerView(VIBE_KANBAN_AI_VIEW_TYPE, (leaf) => new VibeKanbanAiView(leaf, this));
+    this.registerView(VIBE_KANBAN_AGENT_VIEW_TYPE, (leaf) => new VibeKanbanAgentView(leaf, this));
+    this.addRibbonIcon('bot', 'Vibe Kanban agent console', () => void this.openAgentConsole());
     this.registerMarkdownPostProcessor((el, context) => this.renderIssueCard(el, context.sourcePath));
     this.addCommand({
       id: 'new-issue',
@@ -87,8 +90,18 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
       }
     });
     this.addCommand({
+      id: 'open-agent-chat',
+      name: 'Open agent chat for the active issue',
+      checkCallback: (checking) => {
+        const file = this.app.workspace.getActiveFile();
+        if (!file || !this.isIssueFile(file)) return false;
+        if (!checking) void this.openAgentChat(file);
+        return true;
+      }
+    });
+    this.addCommand({
       id: 'resume-ai-session',
-      name: 'Resume (or start) the active issue’s AI session',
+      name: 'Resume the active issue’s AI session in a terminal',
       checkCallback: (checking) => {
         const file = this.app.workspace.getActiveFile();
         if (!file || !this.isIssueFile(file)) return false;
@@ -179,6 +192,42 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     }
     await leaf.setViewState({ type: VIBE_KANBAN_AI_VIEW_TYPE, active: true, state: { path: file.path } });
     if (leaf.view instanceof VibeKanbanAiView) await leaf.view.showIssue(file);
+    await this.app.workspace.revealLeaf(leaf);
+  }
+
+  /**
+   * Open the in-panel copilot chat for a card — the Cursor-style session. Drives
+   * the installed `claude` CLI (no API key) bound to the card's resumable session.
+   */
+  async openAgentChat(file: TFile): Promise<void> {
+    const existing = this.app.workspace.getLeavesOfType(VIBE_KANBAN_AGENT_VIEW_TYPE);
+    const leaf: WorkspaceLeaf | null = existing[0] ?? this.app.workspace.getRightLeaf(false);
+    if (!leaf) {
+      new Notice('Could not open the Vibe Kanban agent panel.');
+      return;
+    }
+    await leaf.setViewState({ type: VIBE_KANBAN_AGENT_VIEW_TYPE, active: true, state: { path: file.path } });
+    if (leaf.view instanceof VibeKanbanAgentView) await leaf.view.showIssue(file);
+    await this.app.workspace.revealLeaf(leaf);
+  }
+
+  /**
+   * Ribbon entry point: reveal the agent console. Binds to the active issue if one
+   * is open, otherwise reveals the existing console (which keeps its last card).
+   */
+  async openAgentConsole(): Promise<void> {
+    const active = this.app.workspace.getActiveFile();
+    if (active && this.isIssueFile(active)) {
+      await this.openAgentChat(active);
+      return;
+    }
+    const existing = this.app.workspace.getLeavesOfType(VIBE_KANBAN_AGENT_VIEW_TYPE);
+    const leaf: WorkspaceLeaf | null = existing[0] ?? this.app.workspace.getRightLeaf(false);
+    if (!leaf) {
+      new Notice('Could not open the Vibe Kanban agent console.');
+      return;
+    }
+    if (!existing.length) await leaf.setViewState({ type: VIBE_KANBAN_AGENT_VIEW_TYPE, active: true });
     await this.app.workspace.revealLeaf(leaf);
   }
 
@@ -432,13 +481,16 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     // An issue necessarily has frontmatter. Restrict the render to that rendered
     // frontmatter block so body-paragraph postprocessors cannot add it twice.
     if (!el.classList.contains('mod-frontmatter')) return;
-    // Only the note's own Reading view — never an inline embed or Live Preview,
-    // where the editable Properties widget must stay intact.
-    const reading = el.closest('.markdown-reading-view');
-    if (!reading) return;
+    // Skip inline embeds so an embedded card doesn't grow a full header. We must
+    // NOT require a `.markdown-reading-view` ancestor: post-processors run while
+    // the section subtree is still DETACHED from the document, so `closest()` to
+    // a high ancestor returns null and the card would never render. Live Preview
+    // renders frontmatter as an editor widget (not through this processor), so it
+    // stays the native, editable Properties list regardless.
+    if (el.closest('.markdown-embed')) return;
     const file = this.app.vault.getAbstractFileByPath(sourcePath);
     if (!(file instanceof TFile)) return;
-    if (reading.querySelector('.ovk-card-render') || el.querySelector(':scope > .ovk-card-render')) return;
+    if (el.querySelector(':scope > .ovk-card-render')) return;
     const frontmatter = this.app.metadataCache.getFileCache(file)?.frontmatter as Record<string, unknown> | undefined;
     if (asString(frontmatter?.[ISSUE_PROPERTIES.marker]).toLowerCase() !== ISSUE_MARKER) return;
 

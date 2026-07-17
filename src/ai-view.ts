@@ -145,7 +145,9 @@ export class VibeKanbanAiView extends ItemView {
   }
 
   private async runSession(file: TFile): Promise<void> {
-    await this.plugin.runCardSession(file);
+    // The primary path is now the in-panel copilot chat (Cursor-style). The
+    // terminal launcher remains available via the command palette.
+    await this.plugin.openAgentChat(file);
     await this.render();
   }
 

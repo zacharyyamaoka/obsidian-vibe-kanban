@@ -16,12 +16,12 @@
   margin: 1em 0;
 }
 
-/* Center the expanded inline board around Obsidian's readable-width anchor.
-   This survives Live Preview's !important margin reset on embedded blocks. */
+/* The expanded inline board is widened to the pane and centered by measured
+   margin-left in bases-board.ts (configureWideEmbed) — mode-agnostic, unlike a
+   CSS translateX which centers in the containing block and mis-centers Live
+   Preview. position:relative keeps it a stable offset parent. */
 .ovk-bases-root.ovk-wide-embed {
   position: relative;
-  left: 50%;
-  transform: translateX(-50%);
 }
 
 .ovk-bases-root .ovk-board {
@@ -724,9 +724,18 @@
 }
 
 /* ── Rendered "pretty mode" card (Reading view) ───────────────────────────── */
-/* Hide the raw property list for an issue note; the card renders in its place.
-   The inline "Properties" toggle re-reveals the native list below the card. */
-.markdown-reading-view .ovk-issue-frontmatter:not(.ovk-show-properties) > :not(.ovk-card-render) {
+/* The native Properties widget renders in the note header (.mod-header), not in
+   the .mod-frontmatter block the card attaches to. So hide the header widget for
+   any reading pane that contains an issue card — unless the "Properties" toggle
+   has added .ovk-show-properties, which reveals the editable widget again. */
+.markdown-reading-view
+  .markdown-preview-view:has(.mod-frontmatter.ovk-issue-frontmatter:not(.ovk-show-properties))
+  .mod-header .metadata-container {
+  display: none;
+}
+
+/* Keep the raw YAML source block hidden inline — "View source" is the way to it. */
+.ovk-issue-frontmatter > .frontmatter {
   display: none;
 }
 
@@ -1347,3 +1356,217 @@
   font-size: var(--font-ui-smaller);
   line-height: 1.5;
 }
+
+/* ── In-panel copilot chat (Cursor-style) ────────────────────────────────── */
+.ovk-agent {
+  --ovk-border: var(--background-modifier-border);
+  --ovk-muted: var(--text-muted);
+  --ovk-faint: var(--text-faint);
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  padding: 0;
+  font-family: var(--font-interface);
+  font-size: var(--font-ui-small);
+  color: var(--text-normal);
+}
+
+.ovk-agent-empty {
+  margin: auto;
+  max-width: 260px;
+  padding: 40px 20px;
+  color: var(--ovk-muted);
+  text-align: center;
+  line-height: 1.5;
+}
+
+.ovk-agent-header {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--ovk-border);
+}
+
+.ovk-agent-identity { display: flex; flex-direction: column; gap: 1px; }
+.ovk-agent-eyebrow { color: var(--ovk-faint); font-size: var(--font-ui-smaller); }
+.ovk-agent-title { margin: 0; font-size: var(--font-ui-medium); font-weight: 600; line-height: 1.3; }
+
+.ovk-agent-meta { display: flex; align-items: center; gap: 8px; }
+.ovk-agent-provider { font-weight: 600; }
+.ovk-agent-nokeys {
+  padding: 1px 6px;
+  border: 1px solid color-mix(in srgb, var(--color-green, #52b788) 45%, var(--ovk-border));
+  border-radius: 999px;
+  color: var(--color-green, #52b788);
+  font-size: calc(var(--font-ui-smaller) - 1px);
+}
+
+.ovk-agent-controls { display: flex; align-items: center; gap: 12px; }
+.ovk-agent-effort { display: inline-flex; align-items: center; gap: 6px; color: var(--ovk-muted); font-size: var(--font-ui-smaller); }
+.ovk-agent-effort select { min-height: 24px; padding: 0 6px; font-size: var(--font-ui-smaller); }
+.ovk-agent-status { margin-left: auto; color: var(--ovk-muted); font-size: var(--font-ui-smaller); font-variant-numeric: tabular-nums; }
+
+.ovk-agent-timeline {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 16px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+/* ── Vibe Kanban / Claude Code-style messages ─────────────────────────────── */
+.ovk-msg { display: flex; flex-direction: column; gap: 6px; }
+.ovk-msg-head { display: flex; align-items: center; gap: 8px; }
+.ovk-msg-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  flex: none;
+  border-radius: 6px;
+  color: var(--ovk-muted);
+  background: var(--background-secondary);
+  border: 1px solid var(--ovk-border);
+}
+.ovk-msg-avatar svg { width: 14px; height: 14px; }
+.ovk-msg-name { color: var(--text-normal); font-weight: 600; font-size: var(--font-ui-smaller); }
+.ovk-msg-dot { width: 7px; height: 7px; border-radius: 50%; background: transparent; }
+.ovk-msg[data-status="streaming"] .ovk-msg-dot,
+.ovk-msg[data-status="running"] .ovk-msg-dot,
+.ovk-msg[data-status="pending"] .ovk-msg-dot {
+  background: var(--color-green, #52b788);
+  box-shadow: 0 0 0 0 color-mix(in srgb, var(--color-green, #52b788) 60%, transparent);
+  animation: ovk-pulse 1.4s ease-out infinite;
+}
+@keyframes ovk-pulse { to { box-shadow: 0 0 0 6px transparent; } }
+.ovk-msg-body {
+  white-space: pre-wrap;
+  word-break: break-word;
+  line-height: 1.6;
+  font-size: var(--font-ui-small);
+  padding-left: 32px;
+}
+
+/* You — a bordered card like Vibe Kanban's user message */
+.ovk-msg-user {
+  padding: 12px 14px;
+  border: 1px solid var(--ovk-border);
+  border-radius: 10px;
+  background: var(--background-primary);
+}
+.ovk-msg-user .ovk-msg-avatar { color: var(--interactive-accent); border-color: color-mix(in srgb, var(--interactive-accent) 35%, var(--ovk-border)); }
+.ovk-msg-user .ovk-msg-body { padding-top: 4px; }
+
+/* Claude — clean flowing text, no heavy card */
+.ovk-msg-assistant .ovk-msg-avatar { color: var(--interactive-accent); }
+
+/* Thinking — dim, italic */
+.ovk-msg-reasoning .ovk-msg-name,
+.ovk-msg-reasoning .ovk-msg-body { color: var(--ovk-faint); }
+.ovk-msg-reasoning .ovk-msg-body { font-style: italic; }
+
+/* Tool — compact mono block with a left accent */
+.ovk-msg-tool .ovk-msg-body {
+  margin-left: 32px;
+  padding: 8px 10px;
+  padding-left: 10px;
+  border: 1px solid var(--ovk-border);
+  border-left: 2px solid color-mix(in srgb, var(--interactive-accent) 45%, var(--ovk-border));
+  border-radius: 7px;
+  background: var(--background-secondary);
+  font-family: var(--font-monospace);
+  font-size: calc(var(--font-ui-smaller));
+  max-height: 240px;
+  overflow: auto;
+}
+.ovk-msg-tool[data-status="error"] .ovk-msg-body { border-left-color: var(--color-red, #e05a4f); }
+.ovk-msg-usage .ovk-msg-body { color: var(--ovk-faint); font-size: var(--font-ui-smaller); }
+
+/* Approval — accent card, actions directly under the input (no empty gap) */
+.ovk-msg-approval .ovk-msg-body {
+  margin-left: 32px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--interactive-accent) 40%, var(--ovk-border));
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--interactive-accent) 7%, var(--background-primary));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.ovk-msg-approval .ovk-msg-name { color: var(--interactive-accent); }
+.ovk-approval-input {
+  margin: 0;
+  max-height: 200px;
+  overflow: auto;
+  font-family: var(--font-monospace);
+  font-size: calc(var(--font-ui-smaller));
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.ovk-approval-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.ovk-approval-actions button {
+  min-height: 28px;
+  padding: 0 12px;
+  border: 1px solid var(--ovk-border);
+  border-radius: 6px;
+  color: var(--text-normal);
+  background: var(--background-primary);
+  font-size: var(--font-ui-smaller);
+  cursor: var(--cursor);
+}
+.ovk-approve { color: var(--text-on-accent) !important; background: var(--interactive-accent) !important; border-color: var(--interactive-accent) !important; }
+.ovk-approve:hover { background: var(--interactive-accent-hover) !important; }
+
+/* System / error one-liners */
+.ovk-msg-sys { display: flex; align-items: center; gap: 6px; color: var(--ovk-faint); font-size: var(--font-ui-smaller); }
+.ovk-msg-sys-error { color: var(--color-red, #e05a4f); }
+.ovk-msg-sysicon { display: inline-flex; }
+.ovk-msg-sysicon svg { width: 14px; height: 14px; }
+
+/* composer */
+.ovk-agent-composer {
+  border-top: 1px solid var(--ovk-border);
+  padding: 10px 14px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.ovk-agent-input {
+  width: 100%;
+  resize: vertical;
+  min-height: 56px;
+  padding: 8px 10px;
+  border: 1px solid var(--ovk-border);
+  border-radius: 8px;
+  background: var(--background-primary);
+  color: var(--text-normal);
+  font-family: var(--font-interface);
+  font-size: var(--font-ui-small);
+}
+.ovk-agent-composer-row { display: flex; align-items: center; gap: 10px; }
+.ovk-agent-hint { color: var(--ovk-faint); font-size: calc(var(--font-ui-smaller) - 1px); }
+.ovk-agent-send {
+  margin-left: auto;
+  min-height: 30px;
+  padding: 0 16px;
+  border: 1px solid var(--interactive-accent);
+  border-radius: 6px;
+  color: var(--text-on-accent);
+  background: var(--interactive-accent);
+  font-size: var(--font-ui-smaller);
+  cursor: var(--cursor);
+}
+.ovk-agent-send:hover { background: var(--interactive-accent-hover); }
+
+/* raw provider events drawer (drift is visible, never silent) */
+.ovk-agent-raw { border-top: 1px solid var(--ovk-border); padding: 6px 14px; font-size: calc(var(--font-ui-smaller) - 1px); }
+.ovk-agent-raw > summary { color: var(--ovk-faint); cursor: var(--cursor); list-style: revert; user-select: none; }
+.ovk-agent-raw > summary.has-unknown { color: var(--color-orange, #e08c3e); font-weight: 600; }
+.ovk-agent-raw-body { max-height: 180px; overflow: auto; margin-top: 6px; }
+.ovk-agent-raw-line { margin: 0 0 2px; padding: 2px 4px; font-family: var(--font-monospace); color: var(--ovk-muted); white-space: pre-wrap; word-break: break-word; }
+.ovk-agent-raw-line.is-unknown { color: var(--color-orange, #e08c3e); background: color-mix(in srgb, var(--color-orange, #e08c3e) 10%, transparent); }

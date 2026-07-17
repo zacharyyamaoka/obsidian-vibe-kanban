@@ -1,0 +1,103 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { ClaudeBridge, claudeCommand, subscriptionEnv } = require('../.test-dist/agent-bridge.cjs');
+
+test('subscriptionEnv strips metered/cloud keys but keeps PATH and OAuth', () => {
+  const cleaned = subscriptionEnv({ PATH: '/usr/bin', ANTHROPIC_API_KEY: 'sk-x', OPENAI_API_KEY: 'sk-y', CLAUDE_CODE_OAUTH_TOKEN: 'tok', HOME: '/home/bam' });
+  assert.equal(cleaned.PATH, '/usr/bin');
+  assert.equal(cleaned.HOME, '/home/bam');
+  assert.equal(cleaned.CLAUDE_CODE_OAUTH_TOKEN, 'tok');
+  assert.equal(cleaned.ANTHROPIC_API_KEY, undefined);
+  assert.equal(cleaned.OPENAI_API_KEY, undefined);
+});
+
+const SID = '4b3f1a2c-9d8e-4f7a-8b6c-1a2b3c4d5e6f';
+
+// A fake child process we can feed canned stream-json lines into. It stays
+// "alive" (does not emit close) so approvals can still write back, like a real
+// turn — the done phase comes from the `result` event, not process exit.
+function fakeSpawn(lines) {
+  const listeners = { data: [], close: [], error: [] };
+  const child = {
+    pid: 4242,
+    _written: [],
+    stdin: { write(d) { child._written.push(d); }, end() {} },
+    stdout: { on(ev, cb) { if (ev === 'data') listeners.data.push(cb); } },
+    stderr: { on() {} },
+    on(ev, cb) { (listeners[ev] || (listeners[ev] = [])).push(cb); },
+    kill() {}
+  };
+  const spawn = () => {
+    queueMicrotask(() => {
+      for (const cb of listeners.data) cb(lines.join('\n') + '\n');
+    });
+    return child;
+  };
+  return { spawn, child };
+}
+
+test('claudeCommand uses --session-id first, --resume after, no API key flags', () => {
+  const first = claudeCommand(SID, false, 'high');
+  assert.ok(first.includes('--output-format=stream-json') && first.includes('--input-format=stream-json'));
+  assert.deepEqual(first.slice(-2), ['--session-id', SID]);
+  const later = claudeCommand(SID, true, 'high');
+  assert.deepEqual(later.slice(-2), ['--resume', SID]);
+  assert.ok(!first.join(' ').match(/api[_-]?key/i));
+});
+
+test('streaming deltas accumulate into one assistant entry, then a done phase', async () => {
+  const events = [];
+  const { spawn } = fakeSpawn([
+    JSON.stringify({ type: 'system', session_id: SID, model: 'claude-opus' }),
+    JSON.stringify({ type: 'stream_event', event: { type: 'message_start', message: { id: 'm1' } } }),
+    JSON.stringify({ type: 'stream_event', index: 0, event: { type: 'content_block_start', content_block: { type: 'text' } } }),
+    JSON.stringify({ type: 'stream_event', index: 0, event: { type: 'content_block_delta', delta: { text: 'Hel' } } }),
+    JSON.stringify({ type: 'stream_event', index: 0, event: { type: 'content_block_delta', delta: { text: 'lo' } } }),
+    JSON.stringify({ type: 'stream_event', index: 0, event: { type: 'content_block_stop' } }),
+    JSON.stringify({ type: 'result', session_id: SID, is_error: false, usage: { output_tokens: 3 } })
+  ]);
+  const bridge = new ClaudeBridge({ spawn, cwd: '/repo', sessionId: SID, hasHistory: false, emit: (e) => events.push(e) });
+  bridge.sendPrompt('hi', 'high');
+  await new Promise((r) => setTimeout(r, 20));
+
+  const session = events.find((e) => e.type === 'session');
+  assert.equal(session.sessionId, SID);
+  const forBlock = events.filter((e) => e.type === 'entry' && e.entry.id === 'm1:0');
+  assert.equal(forBlock[0].mode, 'merge', 'block opens with a merge');
+  const appends = forBlock.filter((e) => e.mode === 'append');
+  assert.deepEqual(appends.map((e) => e.entry.content), ['Hel', 'lo'], 'deltas append in order');
+  assert.ok(forBlock.some((e) => e.entry.status === 'complete'), 'block closes complete');
+  const phases = events.filter((e) => e.type === 'phase').map((e) => e.phase);
+  assert.ok(phases.includes('running') && phases.includes('done'));
+  assert.ok(events.some((e) => e.type === 'entry' && e.entry.kind === 'usage'));
+});
+
+test('a tool control_request surfaces a pending approval, and approve writes an allow control_response', async () => {
+  const events = [];
+  const { spawn, child } = fakeSpawn([
+    JSON.stringify({ type: 'control_request', request_id: 'r1', request: { subtype: 'can_use_tool', tool_name: 'Write', input: { file_path: 'x.txt' } } })
+  ]);
+  const bridge = new ClaudeBridge({ spawn, cwd: '/repo', sessionId: SID, hasHistory: true, emit: (e) => events.push(e) });
+  bridge.sendPrompt('write x', 'high');
+  await new Promise((r) => setTimeout(r, 20));
+
+  const approval = events.find((e) => e.type === 'entry' && e.entry.kind === 'approval' && e.entry.status === 'pending');
+  assert.equal(approval.entry.data.tool, 'Write');
+  assert.equal(approval.entry.data.requestId, 'r1');
+
+  bridge.approve('r1', 'accept');
+  const written = child._written.map((w) => JSON.parse(w));
+  const response = written.find((w) => w.type === 'control_response');
+  assert.equal(response.response.response.behavior, 'allow');
+  assert.deepEqual(response.response.response.updatedInput, { file_path: 'x.txt' });
+});
+
+test('the first user message is what gets written to the CLI stdin', async () => {
+  const { spawn, child } = fakeSpawn([]);
+  const bridge = new ClaudeBridge({ spawn, cwd: '/repo', sessionId: SID, hasHistory: false, emit: () => {} });
+  bridge.sendPrompt('do the thing', 'high');
+  await new Promise((r) => setTimeout(r, 10));
+  const user = child._written.map((w) => JSON.parse(w)).find((w) => w.type === 'user');
+  assert.equal(user.message.role, 'user');
+  assert.equal(user.message.content, 'do the thing');
+});
