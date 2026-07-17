@@ -177,8 +177,14 @@ export function stripFrontmatter(markdown: string): string {
   return markdown.replace(/^﻿?---[\s\S]*?\n---[ \t]*\r?\n?/, '').trim();
 }
 
+/** Remove Obsidian `%%…%%` comments (block or inline) so a hidden note — like the
+ *  injected agent-context pointer — never leaks into an excerpt, preview, or prompt. */
+export function stripComments(markdown: string): string {
+  return markdown.replace(/%%[\s\S]*?%%/g, '');
+}
+
 export function firstNonEmptyLine(markdown: string): string {
-  const withoutFrontmatter = markdown.replace(/^---[\s\S]*?---\s*/, '');
+  const withoutFrontmatter = stripComments(markdown.replace(/^---[\s\S]*?---\s*/, ''));
   return withoutFrontmatter
     .split(/\r?\n/)
     .map((line) => line.replace(/^#{1,6}\s+/, '').trim())
@@ -260,6 +266,137 @@ export function issueAgentContract(): string {
     '- If `vibe-description` is blank, write one short line summarising the outcome.',
     '- Attach a representative artifact (an image, log, or report) and reference it as `vibe-preview` so the card shows a white-box preview.',
     '- Keep the note body updated with progress and evidence of done.'
+  ].join('\n');
+}
+
+// ── Hidden agent-context pointer (injected on every card) ────────────────────
+// Zach's core workflow is to copy a card's path and tell a CLI agent (Claude Code
+// / Codex) "implement this". The agent reads the raw note off disk — so each card
+// carries a hidden `%%…%%` comment: invisible in Reading/Live Preview, but plain
+// text the agent sees. Rather than repeat the full instructions on every card, the
+// pointer names ONE editable protocol note (the "kanban context prompt" Zach asked
+// for), so he can change how agents work in a single place. The stable marker keeps
+// injection idempotent (safe on new cards and when backfilling existing ones).
+
+/** Stable token used to detect an already-injected pointer and to identify the
+ *  protocol note's own frontmatter (`vibe-kanban: agent-context`). */
+export const AGENT_CONTEXT_MARKER = 'vibe-kanban:agent-context';
+
+/** The wikilink basename for a context-note path (drops folders and the extension). */
+export function agentContextLink(contextPath: string): string {
+  return (contextPath.split('/').pop() ?? contextPath).replace(/\.md$/i, '').trim();
+}
+
+/**
+ * The hidden `%%…%%` pointer written near the top of every card body. It tells an
+ * agent reading the file that this is a Kanban card and points it at the shared
+ * protocol note by both a concrete vault path (for a filesystem CLI) and a
+ * `[[wikilink]]` (for Obsidian), plus a one-line summary of the protocol so a
+ * simple agent can act without a second read.
+ */
+export function hiddenAgentContext(contextPath: string): string {
+  const wikilink = agentContextLink(contextPath);
+  return [
+    '%%',
+    `🤖 Vibe Kanban card — AI agent working protocol (${AGENT_CONTEXT_MARKER}).`,
+    'If you are an AI agent working on this card, first read the protocol note and follow it:',
+    `  ${contextPath}`,
+    `  [[${wikilink}]]`,
+    'In short: set `vibe-status: in-progress`, do the work, append an "AI Response" summary to the',
+    'bottom of this card, then set `vibe-status: review`. Leave this comment in place.',
+    '%%'
+  ].join('\n');
+}
+
+/** True when a note already carries the hidden agent-context pointer. */
+export function hasAgentContext(note: string): boolean {
+  return note.includes(AGENT_CONTEXT_MARKER);
+}
+
+/**
+ * Locate the injected agent-context `%%…%%` comment in a note, as `[from, to)`
+ * character offsets (`to` is exclusive, just past the closing `%%`). Returns null
+ * when the note carries no such pointer. Pure so Live Preview can collapse the
+ * block: the pointer must stay in the file (a CLI agent reads it), yet the human
+ * should never see it — Reading view hides `%%` comments natively, but Live Preview
+ * only dims them, so the rendered card has to hide this one explicitly.
+ */
+export function agentContextCommentRange(text: string): { from: number; to: number } | null {
+  const re = /%%[\s\S]*?%%/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) {
+    if (match[0].includes(AGENT_CONTEXT_MARKER)) {
+      return { from: match.index, to: match.index + match[0].length };
+    }
+  }
+  return null;
+}
+
+/** Split a note into its leading YAML frontmatter (kept with its trailing newline)
+ *  and the remaining body. Frontmatter must be the very first thing in the file. */
+export function splitFrontmatter(note: string): { frontmatter: string; body: string } {
+  const match = note.match(/^﻿?---\r?\n[\s\S]*?\r?\n---[ \t]*\r?\n?/);
+  if (!match) return { frontmatter: '', body: note };
+  return { frontmatter: match[0], body: note.slice(match[0].length) };
+}
+
+/**
+ * Idempotently inject the hidden agent-context pointer at the top of a note's body
+ * (below any frontmatter). Returns the note unchanged when it already carries the
+ * pointer, so it is safe on new cards and when backfilling existing ones.
+ */
+export function insertAgentContextIntoNote(note: string, contextPath: string): string {
+  if (hasAgentContext(note)) return note;
+  const { frontmatter, body } = splitFrontmatter(note);
+  const block = hiddenAgentContext(contextPath);
+  const trimmedBody = body.replace(/^\s+/, '');
+  const bodyOut = trimmedBody ? `${block}\n\n${trimmedBody}` : `${block}\n`;
+  return `${frontmatter}${bodyOut}`;
+}
+
+/**
+ * The default body of the editable protocol note (the "kanban context prompt").
+ * Human-editable, but written plainly because an AI reads it verbatim. Pure so it
+ * is testable and the plugin can (re)create the note when it is missing; the
+ * plugin wraps this in frontmatter carrying the `vibe-kanban: agent-context` marker.
+ */
+export function defaultAgentContextBody(): string {
+  return [
+    '# Kanban Agent Context',
+    '',
+    'This note is the shared working protocol for every Vibe Kanban card. Each card',
+    'carries a hidden pointer to this file instead of repeating these instructions, so',
+    'you can edit the protocol once here and every card follows it.',
+    '',
+    '> [!important] If you are an AI agent working a card, do this',
+    '> 1. **Move it to In progress** — set `vibe-status: in-progress` in the card’s frontmatter before you start.',
+    '> 2. **Do the work** described in the card; keep the note body as the source of truth.',
+    '> 3. **Summarise your work** — append an `AI Response` block to the **bottom** of the card (format below).',
+    '> 4. **Move it to In review** — set `vibe-status: review` when you finish, so it lands in the review column.',
+    '',
+    '## AI Response format',
+    '',
+    'Append a block like this to the bottom of the card note. Keep the surrounding `---`',
+    'rules so each response is a clean section, and leave room below it for the human to reply:',
+    '',
+    '```markdown',
+    '---',
+    '',
+    '**AI Response (July 17 2026 3:00PM)**',
+    '',
+    'Here is what I did…',
+    '',
+    '- See this image: ![[result.png]]',
+    '- Open this gallery: [Gallery](file:///path/to/gallery.html)',
+    '',
+    '---',
+    '```',
+    '',
+    'Also set `vibe-description` (a one-line summary) if it is blank, and point',
+    '`vibe-preview` at a representative artifact (an image, log, or report) so the card',
+    'shows a white-box preview.',
+    '',
+    '*Edit this note to change the protocol — every card points here.*'
   ].join('\n');
 }
 

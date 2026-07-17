@@ -273,6 +273,32 @@
   height: 15px;
 }
 
+/* "Open the full board" expand control — a discrete ghost button in the header's
+   right corner, next to the filled "New issue" primary. */
+.ovk-bases-header .ovk-expand {
+  border-color: var(--ovk-border);
+  color: var(--ovk-muted);
+}
+
+.ovk-bases-header .ovk-expand:hover {
+  color: var(--text-normal);
+}
+
+/* The header top bar is a full click target for opening the board (plain click →
+   same window, Ctrl/Cmd-click → new window); the pointer cursor and logo highlight
+   flag it as interactive. */
+.ovk-identity-expandable {
+  cursor: pointer;
+}
+
+.ovk-identity-expandable .ovk-logo {
+  transition: color 120ms ease, border-color 120ms ease;
+}
+
+.ovk-identity-expandable:hover .ovk-logo {
+  border-color: var(--interactive-accent);
+}
+
 .ovk-body {
   display: flex;
   min-height: 0;
@@ -981,6 +1007,36 @@
   height: 15px;
 }
 
+.ovk-launch-protocol {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 26px;
+  padding: 3px 6px;
+  border: 1px solid transparent !important;
+  border-radius: 5px;
+  background-color: transparent !important;
+  background-image: none !important;
+  box-shadow: none !important;
+  color: var(--ovk-muted, var(--text-muted));
+  font-size: var(--font-ui-smaller);
+  cursor: pointer;
+}
+
+.ovk-launch-protocol:hover {
+  color: var(--text-normal);
+  background-color: var(--ovk-hover, var(--background-modifier-hover)) !important;
+}
+
+.ovk-launch-protocol-icon {
+  display: inline-flex;
+}
+
+.ovk-launch-protocol-icon svg {
+  width: 13px;
+  height: 13px;
+}
+
 .ovk-launch-tag {
   margin-left: auto;
   color: var(--ovk-faint);
@@ -1005,122 +1061,422 @@
   height: 12px;
 }
 
-/* — inline "about to launch" config (agent · model · effort · new branch) — */
-.ovk-launch-config {
-  display: flex;
-  flex-direction: column;
-  gap: 9px;
-}
-
-.ovk-launch-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 9px;
-}
-
-.ovk-launch-field {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 30px;
-  padding: 0 9px;
-  border: 1px solid var(--ovk-border);
-  border-radius: 7px;
-  background: var(--background-primary);
-}
-
-.ovk-launch-field-icon {
-  display: inline-flex;
-  color: var(--ovk-muted);
-}
-
-.ovk-launch-field-icon svg {
-  width: 14px;
-  height: 14px;
-}
-
-.ovk-launch-select,
-.ovk-launch-model {
-  border: 0;
-  background: transparent;
-  color: var(--text-normal);
-  font-size: var(--font-ui-smaller);
-  outline: none;
-  box-shadow: none;
-}
-
-.ovk-launch-select {
-  padding-right: 2px;
-  cursor: var(--cursor);
-}
-
-.ovk-launch-model {
-  width: 92px;
-}
-
-.ovk-launch-slider {
-  width: 92px;
-  accent-color: var(--interactive-accent);
-  cursor: var(--cursor);
-}
-
-.ovk-launch-effort-label {
-  min-width: 48px;
-  color: var(--ovk-muted);
-  font-size: var(--font-ui-smaller);
-  text-transform: capitalize;
-}
-
-.ovk-launch-branch {
+/* — the minimal one-line launch bar: "provider model effort … Start session" — */
+.ovk-launch-bar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 10px;
 }
 
-.ovk-launch-checkbox {
+.ovk-launch-words {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+/* Bare, readable words with a hover pill — no boxes (Claude-Code style). */
+.ovk-launch-word {
+  appearance: none;
+  -webkit-appearance: none;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  color: var(--ovk-muted);
-  font-size: var(--font-ui-smaller);
+  gap: 5px;
+  min-height: 26px;
+  padding: 3px 6px;
+  border: 1px solid transparent !important;
+  border-radius: 6px;
+  background-color: transparent !important;
+  background-image: none !important;
+  color: var(--text-normal);
+  font-family: inherit;
+  font-size: var(--font-ui-small);
+  line-height: 1.2;
   cursor: var(--cursor);
+  box-shadow: none !important;
+  transition: background-color 120ms ease, color 120ms ease;
 }
 
-.ovk-launch-checkbox input {
-  margin: 0;
+.ovk-launch-word:hover,
+.ovk-launch-word:focus-visible {
+  background-color: var(--ovk-hover) !important;
 }
 
-.ovk-launch-branch-icon {
+.ovk-launch-word.is-muted {
+  color: var(--text-muted);
+}
+
+.ovk-launch-word-icon {
   display: inline-flex;
+  color: var(--ovk-muted);
 }
 
-.ovk-launch-branch-icon svg {
-  width: 14px;
-  height: 14px;
+.ovk-launch-word-icon svg {
+  width: 13px;
+  height: 13px;
 }
 
-.ovk-launch-branch-name {
-  min-height: 28px;
-  padding: 0 9px;
-  border: 1px solid var(--ovk-border);
+.ovk-launch-branch-word .ovk-launch-word-text {
+  font-family: inherit;
+  font-size: inherit;
+}
+
+/* Inline text input that a word swaps to for model "Custom…" / branch rename. */
+.ovk-launch-word-input {
+  min-width: 120px;
+  min-height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--interactive-accent);
   border-radius: 6px;
   background: var(--background-primary);
   color: var(--text-normal);
   font-family: var(--font-monospace);
   font-size: var(--font-ui-smaller);
+  outline: none;
 }
 
-.ovk-launch-branch-name:disabled {
-  opacity: 0.45;
-}
-
-/* — actions: Start / Resume + copy prompt — */
-.ovk-launch-actions {
+/* — right side: context ring + copy + primary — */
+.ovk-launch-right {
   display: flex;
-  flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
+  margin-left: auto;
+}
+
+.ovk-launch-icon-button {
+  appearance: none;
+  -webkit-appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid transparent !important;
+  border-radius: 6px;
+  color: var(--ovk-muted);
+  background-color: transparent !important;
+  background-image: none !important;
+  box-shadow: none !important;
+  cursor: var(--cursor);
+}
+
+.ovk-launch-icon-button:hover {
+  background-color: var(--ovk-hover) !important;
+  color: var(--text-normal);
+}
+
+.ovk-launch-icon-button svg {
+  width: 15px;
+  height: 15px;
+}
+
+/* The context-window ring: an outlined circle whose accent arc reflects fill %. */
+.ovk-launch-dot {
+  --ovk-ctx-pct: 0;
+  position: relative;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background:
+    conic-gradient(var(--interactive-accent) calc(var(--ovk-ctx-pct) * 1%), transparent 0),
+    var(--background-modifier-border);
+  cursor: var(--cursor);
+  box-shadow: none;
+}
+
+.ovk-launch-dot::after {
+  content: '';
+  position: absolute;
+  inset: 3px;
+  border-radius: 50%;
+  background: var(--background-primary);
+}
+
+.ovk-launch-dot:hover {
+  filter: brightness(1.15);
+}
+
+/* — floating popovers (effort slider · context window) — */
+.ovk-launch-pop {
+  position: fixed;
+  z-index: var(--layer-menu);
+  min-width: 248px;
+  padding: 8px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 12px;
+  background: var(--background-secondary);
+  box-shadow: var(--shadow-l);
+  opacity: 0;
+  transform: translateY(-2px);
+  transition: opacity 90ms ease, transform 90ms ease;
+}
+
+.ovk-launch-pop.is-open {
+  opacity: 1;
+  transform: none;
+}
+
+.ovk-pop-head {
+  padding: 5px 7px 9px;
+  color: var(--ovk-muted);
+  font-size: var(--font-ui-smaller);
+}
+
+.ovk-pop-head strong {
+  color: var(--text-normal);
+}
+
+.ovk-effort-scale {
+  display: block;
+  padding: 0 7px 5px;
+}
+
+.ovk-effort-labels {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 9px;
+}
+
+.ovk-effort-end {
+  color: var(--ovk-faint);
+  font-size: calc(var(--font-ui-smaller) - 1px);
+}
+
+.ovk-effort-slider {
+  appearance: none;
+  -webkit-appearance: none;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  cursor: var(--cursor);
+}
+
+.ovk-effort-slider-shell {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-around;
+  height: 29px;
+  padding: 0 8px;
+  border-radius: 7px;
+  background: var(--background-modifier-hover);
+}
+
+.ovk-effort-tick {
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--text-faint);
+}
+
+.ovk-effort-slider::-webkit-slider-runnable-track {
+  height: 29px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+}
+
+.ovk-effort-slider::-webkit-slider-thumb {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 21px;
+  height: 29px;
+  margin-top: 0;
+  border: 0;
+  border-radius: 7px;
+  background: var(--text-normal);
+  box-shadow: 0 1px 3px rgb(0 0 0 / 28%);
+}
+
+.ovk-launch-effortpop {
+  min-width: 296px;
+}
+
+/* Claude-Code-shaped picker used for Agent and Models. It lives in the launcher
+ * rather than inheriting Obsidian's generic context-menu layout. */
+.ovk-launch-picker {
+  min-width: 276px;
+  padding: 7px;
+}
+
+.ovk-launch-picker-title {
+  padding: 5px 8px 7px;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+}
+
+.ovk-launch-picker-option {
+  appearance: none;
+  -webkit-appearance: none;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 32px;
+  gap: 7px;
+  padding: 5px 8px;
+  border: 1px solid transparent !important;
+  border-radius: 6px;
+  background-color: transparent !important;
+  background-image: none !important;
+  box-shadow: none !important;
+  color: var(--text-normal);
+  font-family: inherit;
+  font-size: var(--font-ui-small);
+  text-align: left;
+  cursor: var(--cursor);
+}
+
+.ovk-launch-picker-option:hover,
+.ovk-launch-picker-option:focus-visible {
+  background-color: var(--background-modifier-hover) !important;
+}
+
+.ovk-launch-picker-option.is-selected {
+  font-weight: 600;
+}
+
+.ovk-launch-picker-option-text {
+  min-width: 0;
+  flex: 1;
+}
+
+.ovk-launch-picker-option-icon,
+.ovk-launch-picker-option-check {
+  display: inline-flex;
+  color: var(--text-muted);
+}
+
+.ovk-launch-picker-option-check {
+  color: var(--text-normal);
+}
+
+.ovk-launch-picker-option-icon svg,
+.ovk-launch-picker-option-check svg {
+  width: 14px;
+  height: 14px;
+}
+
+.ovk-launch-picker-separator {
+  height: 1px;
+  margin: 6px 2px;
+  background: var(--background-modifier-border);
+}
+
+.ovk-ctx-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ovk-ctx-label {
+  color: var(--text-normal);
+  font-size: var(--font-ui-smaller);
+}
+
+.ovk-ctx-value {
+  color: var(--text-normal);
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-smaller);
+  font-variant-numeric: tabular-nums;
+}
+
+.ovk-ctx-track {
+  margin: 8px 0 6px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--background-modifier-border);
+  overflow: hidden;
+}
+
+.ovk-ctx-fill {
+  height: 100%;
+  border-radius: 2px;
+  background: var(--interactive-accent);
+}
+
+.ovk-ctx-fill.is-hot {
+  background: var(--color-red);
+}
+
+.ovk-ctx-meta {
+  color: var(--ovk-muted);
+  font-size: calc(var(--font-ui-smaller) - 1px);
+}
+
+.ovk-ctx-note {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--background-modifier-border);
+  color: var(--ovk-faint);
+  font-size: calc(var(--font-ui-smaller) - 1px);
+}
+
+.ovk-ctx-note code {
+  font-size: calc(var(--font-ui-smaller) - 1px);
+}
+
+/* — plan usage limits (pulled live from `claude -p "/usage"`) — */
+.ovk-ctx-limits {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--background-modifier-border);
+}
+
+.ovk-ctx-limits-head {
+  margin-bottom: 8px;
+  color: var(--ovk-muted);
+  font-size: var(--font-ui-smaller);
+  font-weight: 600;
+}
+
+.ovk-ctx-loading {
+  color: var(--ovk-faint);
+  font-size: calc(var(--font-ui-smaller) - 1px);
+}
+
+.ovk-ctx-limit {
+  margin-bottom: 9px;
+}
+
+.ovk-ctx-limit:last-child {
+  margin-bottom: 0;
+}
+
+.ovk-ctx-limit-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.ovk-ctx-limit-label {
+  color: var(--text-normal);
+  font-size: calc(var(--font-ui-smaller) - 1px);
+}
+
+.ovk-ctx-limit-pct {
+  color: var(--ovk-muted);
+  font-variant-numeric: tabular-nums;
+  font-size: calc(var(--font-ui-smaller) - 1px);
+}
+
+.ovk-ctx-limit-reset {
+  margin-top: 3px;
+  color: var(--ovk-faint);
+  font-size: calc(var(--font-ui-smaller) - 2px);
 }
 
 .ovk-launch-button {
@@ -1754,6 +2110,13 @@
 /* System / error one-liners */
 .ovk-msg-sys { display: flex; align-items: center; gap: 6px; color: var(--ovk-faint); font-size: var(--font-ui-smaller); }
 .ovk-msg-sys-error { color: var(--color-red, #e05a4f); }
+/* "Saved transcript" divider shown above replayed history when a card is reopened. */
+.ovk-agent-divider {
+  display: flex; align-items: center; gap: 8px;
+  margin: 2px 0 4px; color: var(--ovk-faint);
+  font-size: calc(var(--font-ui-smaller) - 1px); text-transform: uppercase; letter-spacing: 0.04em;
+}
+.ovk-agent-divider::before, .ovk-agent-divider::after { content: ''; flex: 1 1 auto; height: 1px; background: var(--ovk-border); }
 .ovk-msg-sysicon { display: inline-flex; }
 .ovk-msg-sysicon svg { width: 14px; height: 14px; }
 

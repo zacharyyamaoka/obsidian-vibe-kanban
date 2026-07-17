@@ -31,7 +31,13 @@ export type IssueStatus =
 
 export type IssuePriority = 'none' | 'urgent' | 'high' | 'medium' | 'low';
 export type AgentKind = 'claude-code' | 'codex' | 'manual';
-export type Effort = 'low' | 'medium' | 'high' | 'max';
+/**
+ * Effort vocabulary — the union of every CLI's reasoning levels so a card can hold
+ * whichever provider it targets. Claude's `--effort` takes low/medium/high/xhigh/max;
+ * Codex's `model_reasoning_effort` adds `ultra` on the gpt-5.6 models. The launcher's
+ * effort slider only offers the levels valid for the card's current provider.
+ */
+export type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
 
 /**
  * Where a card note opens:
@@ -133,6 +139,14 @@ export interface ObsidianVibeKanbanSettings {
   defaultEffort: Effort;
   openNewCardInNewWindow: boolean;
   renderedCardView: boolean;
+  /**
+   * When true (default), a hidden `%%…%%` pointer is written into every new card
+   * telling an AI agent it is working a Kanban card and to follow the shared
+   * protocol note. Invisible in Obsidian; read off disk by a CLI agent.
+   */
+  injectAgentContext: boolean;
+  /** The single editable protocol note every card's hidden pointer references. */
+  agentContextNote: string;
   /**
    * When true (default), "Insert board in current note" prepends an H1 heading
    * above the board embed so the board appears in Obsidian's outline / header

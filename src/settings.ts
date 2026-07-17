@@ -13,6 +13,8 @@ export const DEFAULT_SETTINGS: ObsidianVibeKanbanSettings = {
   defaultEffort: 'high',
   openNewCardInNewWindow: false,
   renderedCardView: true,
+  injectAgentContext: true,
+  agentContextNote: 'Projects/Obsidian Vibe Kanban/Kanban Agent Context.md',
   insertBoardHeading: true,
   boardHeadingText: 'Vibe Kanban',
   terminalCommand: '',
@@ -149,6 +151,29 @@ export class ObsidianVibeKanbanSettingTab extends PluginSettingTab {
         this.plugin.settings.renderedCardView = value;
         await this.plugin.saveSettings();
       }));
+
+    new Setting(containerEl)
+      .setName('Inject agent context into cards')
+      .setDesc('Write a hidden pointer into every new card telling an AI agent it is working a Kanban card and to follow the shared protocol note. It is invisible in Reading/Live Preview but read off disk by a CLI agent, so copying a card’s path and saying “implement this” is enough. Use the command “Add agent context to all issue cards” to backfill existing cards.')
+      .addToggle((toggle) => toggle.setValue(this.plugin.settings.injectAgentContext).onChange(async (value) => {
+        this.plugin.settings.injectAgentContext = value;
+        await this.plugin.saveSettings();
+      }));
+
+    new Setting(containerEl)
+      .setName('Agent context note')
+      .setDesc('The single editable protocol note every card points to: move it to In progress, do the work, append an “AI Response” summary to the bottom, move it to In review. Created automatically if missing — edit it to change how agents handle every card.')
+      .addText((text) => text
+        .setPlaceholder(DEFAULT_SETTINGS.agentContextNote)
+        .setValue(this.plugin.settings.agentContextNote)
+        .onChange(async (value) => {
+          this.plugin.settings.agentContextNote = value.trim() || DEFAULT_SETTINGS.agentContextNote;
+          await this.plugin.saveSettings();
+        }))
+      .addExtraButton((button) => button
+        .setIcon('book-open')
+        .setTooltip('Open (or create) the agent context note')
+        .onClick(() => void this.plugin.openAgentContextNote()));
 
     new Setting(containerEl)
       .setName('Add a heading above inserted boards')

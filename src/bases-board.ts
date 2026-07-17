@@ -4,11 +4,12 @@ import {
   BasesView,
   Keymap,
   Notice,
+  Platform,
   type QueryController,
   TFile,
   setIcon
 } from 'obsidian';
-import { agentLabel, stripWikiSyntax } from './core';
+import { agentLabel, insertAgentContextIntoNote, stripWikiSyntax } from './core';
 import { folderFromInFolderFilter } from './board-template';
 import type ObsidianVibeKanbanPlugin from './main';
 import {
@@ -203,6 +204,26 @@ export class VibeKanbanBasesView extends BasesView {
       text: `${entries.length} ${entries.length === 1 ? 'note' : 'notes'} · filters and sort come from this Base`
     });
 
+    // When the board is embedded in a note, it can be opened full-screen — its
+    // backing `.base` as its own tab, so the inline embed becomes the whole-pane
+    // board (Zach: "an expand icon in the right corner … or if I ctrl click on the
+    // top bar" — and "when I click the top bar it should open"). Both affordances
+    // point at the same base and only appear on an embed; `embedBaseFile()` is null
+    // on the already-full-screen tab. A plain click opens the full board in place
+    // (reusing the active leaf, so the back arrow returns to the host note);
+    // Ctrl/Cmd-click opens it in a separate window — the same convention as the
+    // expand button and the card clicks below.
+    const fullBoardBase = this.embedBaseFile();
+    if (fullBoardBase) {
+      identity.addClass('ovk-identity-expandable');
+      identity.setAttr('title', `Open the full board (${fullBoardBase.basename}) · Ctrl/Cmd-click for a new window`);
+      identity.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        void this.openFullBoard(fullBoardBase, Boolean(Keymap.isModEvent(event)));
+      });
+    }
+
     const controls = header.createDiv({ cls: 'ovk-controls' });
     const isWriteable = Boolean(notePropertyName(statusProperty));
     const defaultColumn = columns.find((column) => column.value === 'todo') ?? columns[0];
@@ -212,6 +233,18 @@ export class VibeKanbanBasesView extends BasesView {
     });
     newButton.disabled = !isWriteable || !defaultColumn;
     if (!isWriteable) newButton.title = 'Choose a frontmatter property for board columns before creating cards.';
+
+    if (fullBoardBase) {
+      const expand = controls.createEl('button', {
+        cls: 'ovk-icon-button ovk-expand',
+        attr: { type: 'button', 'aria-label': 'Open the full board', title: 'Open the full board (Ctrl/Cmd-click for a new window)' }
+      });
+      setIcon(expand, 'maximize-2');
+      expand.onclick = (event) => {
+        event.preventDefault();
+        void this.openFullBoard(fullBoardBase, Boolean(Keymap.isModEvent(event)));
+      };
+    }
   }
 
   private renderColumn(
@@ -439,6 +472,13 @@ export class VibeKanbanBasesView extends BasesView {
       frontmatter[ISSUE_PROPERTIES.created] ??= timestamp;
       frontmatter[ISSUE_PROPERTIES.modified] = timestamp;
     });
+    // Inject the hidden agent-context pointer so a CLI agent told to "implement this"
+    // knows it is a Kanban card and follows the shared protocol note. Ensuring the
+    // note first keeps the pointer from dangling.
+    if (this.plugin.settings.injectAgentContext) {
+      await this.plugin.ensureAgentContextNote();
+      await this.plugin.app.vault.process(file, (data) => insertAgentContextIntoNote(data, this.plugin.settings.agentContextNote));
+    }
     // This is a modal-less "Untitled" quick-create, so land the cursor on the inline
     // title (selected) exactly like Ctrl+N — the user names the card without a second click.
     await this.plugin.openIssue(file, undefined, { focusTitle: true });
@@ -465,9 +505,52 @@ export class VibeKanbanBasesView extends BasesView {
     return folderFromInFolderFilter(text);
   }
 
+  /**
+   * The link source of the embed this board is rendered inside (`Foo.base#View`),
+   * or null when the board is the full-screen `.base` tab itself. Read from the
+   * nearest embed wrapper that carries a `src`, so it names the base, never the host.
+   */
+  private embedSrc(): string | null {
+    const host = this.root.closest(
+      '.internal-embed[src], .cm-embed-block[src], .bases-embed[src]'
+    ) as HTMLElement | null;
+    return host?.getAttribute('src') ?? null;
+  }
+
+  /**
+   * The `.base` file this board can expand into — resolved from the embed src so it
+   * always points at the base, never the host note. Returns null when the board is
+   * already full-screen (no embed wrapper) or the source can't be resolved, which
+   * is what keeps the expand affordances off the standalone board tab.
+   */
+  private embedBaseFile(): TFile | null {
+    const src = this.embedSrc();
+    if (!src) return null;
+    const linktext = src.split('#')[0].trim();
+    const resolved = this.plugin.app.metadataCache.getFirstLinkpathDest(linktext, this.hostNoteFile()?.path ?? '');
+    return resolved instanceof TFile ? resolved : null;
+  }
+
+  /**
+   * Open the full-screen version of an embedded board: its backing `.base` becomes
+   * the whole-pane board. A plain open reuses the **active leaf** (the one showing
+   * the host note), so the board replaces it in place and Obsidian's back arrow
+   * returns to the host note — the same `getLeaf(false)` convention as opening a
+   * card. Opening it in a *new tab* would give the board its own fresh history with
+   * no "back", which is exactly what Zach hit ("opening in a new window so I cannot
+   * quickly jump back"). Ctrl/Cmd-click still pops a separate window on desktop.
+   */
+  private async openFullBoard(base: TFile, newWindow: boolean): Promise<void> {
+    const leaf = newWindow && Platform.isDesktopApp
+      ? this.plugin.app.workspace.getLeaf('window')
+      : this.plugin.app.workspace.getLeaf(false);
+    await leaf.openFile(base);
+    await this.plugin.app.workspace.revealLeaf(leaf);
+  }
+
   /** The `.base` file backing this view — an embedded board's source, or the tab's own file. */
   private baseFile(): TFile | null {
-    const src = this.root.closest('.internal-embed')?.getAttribute('src');
+    const src = this.embedSrc();
     if (src) {
       const linktext = src.split('#')[0].trim();
       const resolved = this.plugin.app.metadataCache.getFirstLinkpathDest(linktext, '');

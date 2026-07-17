@@ -73,6 +73,16 @@ Other notes (`.md`) and Bases (`.base`) are never used as a preview — they are
 
 The former fenced `vibe-kanban` block and standalone board tab are intentionally not the primary UI anymore. Existing card notes and their YAML schema remain compatible.
 
+## Hidden agent context (copy a card, say "implement this")
+
+A common workflow is to copy a card's file path and tell a CLI agent — Claude Code or Codex — *"implement this: `<path>`"*. The agent reads the raw note off disk, so the plugin writes a **hidden pointer** into every card: an Obsidian `%%…%%` comment that is invisible in Reading and Live Preview but is plain text the agent sees. Rather than repeat the full instructions on every card, the pointer names **one editable protocol note** — the "kanban context prompt" — so you change how every agent works in a single place.
+
+- **The protocol note.** `Settings → Obsidian Vibe Kanban → Agent context note` (default `Projects/Obsidian Vibe Kanban/Kanban Agent Context.md`) is created automatically the first time a card needs it. It tells an agent to: **move the card to In progress** (`vibe-status: in-progress`), do the work, **append an `AI Response` summary** to the bottom of the card (a dated `--- … ---` block, leaving room for you to reply below), then **move it to In review** (`vibe-status: review`). Edit that note to change the protocol — every card follows it.
+- **On each card.** New cards (the modal *New issue*, a board's **+** quick-add, and *Make the active note an issue*) get the hidden pointer automatically. It is skipped from excerpts/previews, so it never becomes the card's summary line. Toggle it with **Settings → Obsidian Vibe Kanban → Inject agent context into cards**.
+- **Backfill and open.** The Command Palette has **Add agent context to all issue cards** (adds the pointer to existing cards that lack it — idempotent) and **Open the agent context note** (creates it if missing). In the rendered "pretty mode" card, a small **Protocol** link beside *AI session* opens the same note.
+
+Implementation: pure, unit-tested helpers in `core.ts` (`hiddenAgentContext`, `insertAgentContextIntoNote`, `hasAgentContext`, `defaultAgentContextBody`); injection at every card-creation seam in `issue-store.ts` / `bases-board.ts`; note creation and commands in `main.ts`.
+
 ## AI sessions (manage and resume)
 
 Vibe Kanban's headline job is **managing AI sessions** and letting you **seamlessly return** to the one for a card. That is inherently coupled to the specific AI — you resume a Claude Code session differently from a Codex one — so each agent has a small first-class adapter (`agent-session.ts`) behind one *start / resume* verb. Several agents coexist; no single model is bundled or hard-wired.

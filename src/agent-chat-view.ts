@@ -99,6 +99,8 @@ export class VibeKanbanAgentView extends ItemView {
   }
 
   async onClose(): Promise<void> {
+    if (this.running && this.plugin.transcripts.current()) this.plugin.transcripts.record({ type: 'phase', phase: 'stopped' });
+    await this.plugin.transcripts.close();
     this.suggest?.destroy();
     this.suggest = null;
     this.bridge?.close();
@@ -110,14 +112,31 @@ export class VibeKanbanAgentView extends ItemView {
     const candidate = state as { path?: string; contextPath?: string } | null;
     if (candidate && typeof candidate.contextPath === 'string') this.contextPath = candidate.contextPath;
     if (candidate && typeof candidate.path === 'string' && candidate.path !== this.issuePath) {
-      this.bridge?.close();
-      this.bridge = null;
-      this.primed = false;
-      this.entries.clear();
-      this.resetContext();
+      await this.unbindSession();
       this.issuePath = candidate.path;
     }
     await this.render();
+  }
+
+  /**
+   * Tear down the current card's live session before binding another. Flushes its
+   * transcript to disk first — recording that the turn was interrupted if it was
+   * still running — so returning to the card re-renders the full history instead
+   * of a blank panel (the bug this fixes). The CLI session persists independently,
+   * so "Resume" still continues it.
+   */
+  private async unbindSession(): Promise<void> {
+    if (this.running && this.plugin.transcripts.current()) {
+      this.plugin.transcripts.record({ type: 'system', text: 'Session interrupted — switched away. Resume to continue.', level: 'system' });
+      this.plugin.transcripts.record({ type: 'phase', phase: 'stopped' });
+    }
+    await this.plugin.transcripts.close();
+    this.bridge?.close();
+    this.bridge = null;
+    this.primed = false;
+    this.running = false;
+    this.entries.clear();
+    this.resetContext();
   }
 
   /** Different card → a different task: drop the pinned/announced context. */
@@ -138,11 +157,7 @@ export class VibeKanbanAgentView extends ItemView {
   async showComposer(contextPath?: string): Promise<void> {
     if (typeof contextPath === 'string') this.contextPath = contextPath;
     if (this.issuePath) {
-      this.bridge?.close();
-      this.bridge = null;
-      this.primed = false;
-      this.entries.clear();
-      this.resetContext();
+      await this.unbindSession();
       this.issuePath = '';
       this.issue = null;
     }
@@ -152,11 +167,7 @@ export class VibeKanbanAgentView extends ItemView {
 
   async showIssue(file: TFile): Promise<void> {
     if (file.path !== this.issuePath) {
-      this.bridge?.close();
-      this.bridge = null;
-      this.primed = false;
-      this.entries.clear();
-      this.resetContext();
+      await this.unbindSession();
     }
     this.issuePath = file.path;
     await this.render();
@@ -200,9 +211,34 @@ export class VibeKanbanAgentView extends ItemView {
     this.timelineEl = root.createDiv({ cls: 'ovk-agent-timeline' });
     this.renderRawDrawer(root);
     this.renderComposer(root);
+    await this.replayTranscript();
     if (this.issue.agent !== 'claude-code') {
       this.systemLine(`This build's live copilot supports Claude Code; ${this.issue.agent} session resume is available from the AI panel.`);
     }
+  }
+
+  /**
+   * Re-render the card's saved transcript so its full history is visible the moment
+   * you return to it — the durable fix for "I went back to the card and can't see
+   * anything." Reads the live-recorded model (transcript-store.ts) and replays each
+   * item through the same render path, so it looks exactly like the live stream.
+   */
+  private async replayTranscript(): Promise<void> {
+    if (!this.issue) return;
+    const session = this.issue.session;
+    if (!isSessionId(session)) return;
+    const model = await this.plugin.transcripts.open(session, this.issuePath);
+    if (!model.items.length) return;
+    // History exists → the card contract was already sent; don't re-prime it.
+    this.primed = true;
+    this.timelineEl.createDiv({ cls: 'ovk-agent-divider', text: 'Saved transcript' });
+    for (const item of model.items) {
+      if (item.kind === 'user') this.appendUserBubble(item.text);
+      else if (item.kind === 'system') this.systemLine(item.text, item.level);
+      else this.renderEntry('merge', item.entry);
+    }
+    if (model.phase === 'error') this.statusEl.setText('error');
+    else if (model.phase === 'stopped') this.statusEl.setText('stopped');
   }
 
   private renderHeader(root: HTMLElement, issue: IssueData): void {
@@ -571,8 +607,12 @@ export class VibeKanbanAgentView extends ItemView {
     if (!hasHistory && file instanceof TFile) {
       sessionId = newSessionId();
       await this.plugin.store.update(file, { session: sessionId });
+      this.issue = { ...this.issue, session: sessionId };
       hasHistory = false;
     }
+    // Bind the live transcript to this session so every turn is recorded to the
+    // vault as it streams (and continues any saved history for a resumed card).
+    await this.plugin.transcripts.open(sessionId, this.issuePath);
     const ambientEnv = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {};
     this.bridge = new ClaudeBridge({
       spawn,
@@ -618,6 +658,7 @@ export class VibeKanbanAgentView extends ItemView {
     if (contextBlock) message = `${contextBlock}\n\n---\n${message}`;
 
     this.appendUserBubble(text);
+    this.plugin.transcripts.record({ type: 'user', text });
     this.setRunning(true);
     if (this.issue?.status === 'todo') {
       const file = this.plugin.app.vault.getAbstractFileByPath(this.issuePath);
@@ -632,11 +673,20 @@ export class VibeKanbanAgentView extends ItemView {
   }
 
   private onBridgeEvent(event: BridgeEvent): void {
-    if (event.type === 'entry') this.renderEntry(event.mode, event.entry);
-    else if (event.type === 'session') this.persistSession(event.sessionId);
-    else if (event.type === 'phase') this.onPhase(event.phase);
-    else if (event.type === 'native') this.onNative(event.event, event.known);
-    else if (event.type === 'error') this.systemLine(event.message, 'error');
+    if (event.type === 'entry') {
+      this.renderEntry(event.mode, event.entry);
+      this.plugin.transcripts.record({ type: 'entry', mode: event.mode, entry: event.entry });
+    } else if (event.type === 'session') {
+      this.persistSession(event.sessionId);
+    } else if (event.type === 'phase') {
+      this.onPhase(event.phase);
+      this.plugin.transcripts.record({ type: 'phase', phase: event.phase });
+    } else if (event.type === 'native') {
+      this.onNative(event.event, event.known);
+    } else if (event.type === 'error') {
+      this.systemLine(event.message, 'error');
+      this.plugin.transcripts.record({ type: 'system', text: event.message, level: 'error' });
+    }
   }
 
   private onPhase(phase: 'running' | 'done' | 'error' | 'stopped'): void {

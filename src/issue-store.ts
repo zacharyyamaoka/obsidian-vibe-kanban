@@ -1,5 +1,5 @@
 import { type CachedMetadata, App, TFile, normalizePath } from 'obsidian';
-import { asString, asStringList, firstNonEmptyLine, isImageExtension, nextOrder, normalizeExtension, normalizePriority, normalizeStatus, selectPreviewCandidate, stripWikiSyntax, type PreviewCandidate } from './core';
+import { asString, asStringList, firstNonEmptyLine, insertAgentContextIntoNote, isImageExtension, nextOrder, normalizeExtension, normalizePriority, normalizeStatus, selectPreviewCandidate, stripWikiSyntax, type PreviewCandidate } from './core';
 import { ISSUE_MARKER, ISSUE_PROPERTIES, type AgentKind, type Effort, type IssueData, type IssuePreview, type IssuePriority, type IssueStatus, type NewIssueInput, type ObsidianVibeKanbanSettings } from './types';
 
 function now(): string {
@@ -28,7 +28,14 @@ function propertyValue(frontmatter: Record<string, unknown> | undefined, key: st
 }
 
 export class IssueStore {
-  constructor(private readonly app: App, private readonly settings: ObsidianVibeKanbanSettings, private readonly persistSettings: () => Promise<void>) {}
+  constructor(
+    private readonly app: App,
+    private readonly settings: ObsidianVibeKanbanSettings,
+    private readonly persistSettings: () => Promise<void>,
+    /** Ensures the shared agent-context protocol note exists before a card points
+     *  at it, so the hidden pointer never dangles. Supplied by the plugin. */
+    private readonly ensureContextNote?: () => Promise<unknown>
+  ) {}
 
   async all(): Promise<IssueData[]> {
     const files = this.app.vault.getMarkdownFiles();
@@ -119,6 +126,7 @@ export class IssueStore {
     const id = `${this.settings.idPrefix}-${this.settings.nextIssueNumber}`;
     this.settings.nextIssueNumber += 1;
     await this.persistSettings();
+    if (this.settings.injectAgentContext) await this.ensureContextNote?.();
     const file = await this.app.vault.create(
       await this.uniquePath(folder, safeFilename(input.title)),
       this.renderNewIssue(id, input, nextOrder(allIssues, input.status))
@@ -147,6 +155,10 @@ export class IssueStore {
       frontmatter[ISSUE_PROPERTIES.created] ??= now();
       frontmatter[ISSUE_PROPERTIES.modified] = now();
     });
+    if (this.settings.injectAgentContext) {
+      await this.ensureContextNote?.();
+      await this.app.vault.process(file, (data) => insertAgentContextIntoNote(data, this.settings.agentContextNote));
+    }
   }
 
   async update(file: TFile, patch: Partial<Pick<IssueData, 'status' | 'priority' | 'order' | 'contexts' | 'workspace' | 'agent' | 'model' | 'effort' | 'session' | 'branch' | 'parent' | 'related'>>): Promise<void> {
@@ -218,6 +230,9 @@ export class IssueStore {
       input.description.trim() || 'Describe the outcome, constraints, and evidence of done here.',
       ''
     ];
-    return frontmatter.join('\n');
+    const note = frontmatter.join('\n');
+    return this.settings.injectAgentContext
+      ? insertAgentContextIntoNote(note, this.settings.agentContextNote)
+      : note;
   }
 }

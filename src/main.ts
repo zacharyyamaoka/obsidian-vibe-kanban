@@ -7,15 +7,105 @@ import { VIBE_KANBAN_BASE_VIEW_TYPE, VibeKanbanBasesView } from './bases-board';
 import { inlineBoardEmbed, inlineBoardInsertion, joinVaultPath, parentFolder, renderVibeKanbanBase, safeBoardName } from './board-template';
 import { discoverProjects, type ProjectRef } from './projects';
 import type { EditorView } from '@codemirror/view';
-import { agentLabel, asString, asStringList, buildIssuePrompt, defaultBranchName, isAiChatLink, priorityLabel, stripWikiSyntax } from './core';
+import { agentLabel, asString, asStringList, buildIssuePrompt, defaultAgentContextBody, hasAgentContext, insertAgentContextIntoNote, isAiChatLink, priorityLabel, stripWikiSyntax } from './core';
 import { issueCardEditorExtension, refreshCardEffect } from './edit-card';
 import { IssueStore } from './issue-store';
+import { TranscriptStore } from './transcript-store';
 import { NewBoardModal, NewIssueModal } from './modals';
 import { DEFAULT_SETTINGS, ObsidianVibeKanbanSettingTab } from './settings';
 import { ISSUE_MARKER, ISSUE_PROPERTIES, STATUS_DEFINITIONS, type AgentKind, type BoardFilter, type Effort, type NewBoardInput, type NewIssueInput, type ObsidianVibeKanbanSettings, type OpenTarget } from './types';
 
-/** The card-effort scale, low→max, indexed by the launcher's effort slider. */
-const EFFORT_SCALE: Effort[] = ['low', 'medium', 'high', 'max'];
+/**
+ * Per-provider effort scales (Faster → Smarter), each matching that CLI's exact
+ * vocabulary so the slider word is the *same word the CLI takes*:
+ *  - Claude `--effort`: low / medium / high / xhigh / max  (from `claude --help`).
+ *  - Codex `model_reasoning_effort`: adds `ultra` on the gpt-5.6 models
+ *    (from `~/.codex/models_cache.json`).
+ * The card stores one `vibe-effort`; when the provider changes we re-clamp it into
+ * the new provider's scale (see `clampEffort`) so a card never holds a level its CLI
+ * would reject (e.g. Codex `ultra` handed to `claude --effort`).
+ */
+const EFFORT_SCALES: Record<AgentKind, Effort[]> = {
+  'claude-code': ['low', 'medium', 'high', 'xhigh', 'max'],
+  codex: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+  manual: ['low', 'medium', 'high', 'xhigh', 'max']
+};
+
+/** Global low→high ordering used to map an effort between provider scales. */
+const EFFORT_ORDER: Effort[] = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+
+/** Clamp an effort into a provider's scale: keep it if valid, else pick the highest
+ *  scale level whose global rank does not exceed the requested one (so Codex `ultra`
+ *  → Claude `max`, and an unknown value → the scale's default). */
+function clampEffort(effort: string, scale: Effort[]): Effort {
+  if ((scale as string[]).includes(effort)) return effort as Effort;
+  const rank = EFFORT_ORDER.indexOf(effort as Effort);
+  let best = scale[Math.min(2, scale.length - 1)]; // default ≈ "high"
+  if (rank >= 0) for (const level of scale) { if (EFFORT_ORDER.indexOf(level) <= rank) best = level; }
+  return best;
+}
+
+/** Short, readable provider word for the minimal launcher (Zach: "Claude Opus 4.8
+ *  Max" / "Codex …" / "Manual"). The picker menu uses the fuller labels. */
+const PROVIDER_LABELS: Record<AgentKind, string> = { 'claude-code': 'Claude', codex: 'Codex', manual: 'Manual' };
+const PROVIDER_OPTIONS: [AgentKind, string][] = [['claude-code', 'Claude Code'], ['codex', 'Codex'], ['manual', 'Manual']];
+
+/** Model presets offered in the model word's picker — the real, current models each
+ *  CLI exposes (Claude family; Codex slugs from `~/.codex/models_cache.json`). The
+ *  card `model` is a display/prompt string, so "Custom…" keeps free-text too. */
+const MODEL_PRESETS: Record<AgentKind, string[]> = {
+  'claude-code': ['default', 'Opus 4.8', 'Sonnet 5', 'Haiku 4.5', 'Fable 5'],
+  codex: ['default', 'gpt-5.6-terra', 'gpt-5.6-sol', 'gpt-5.6-luna', 'gpt-5.5', 'gpt-5.4', 'gpt-5.4-mini', 'gpt-5.3-codex-spark'],
+  manual: ['default']
+};
+
+/** Capitalise the stored (lowercase) effort for display: `high` → `High`. */
+function effortDisplay(effort: string): string {
+  return effort ? effort.charAt(0).toUpperCase() + effort.slice(1) : 'High';
+}
+
+/** The launcher always exposes a readable model label, never the stored `default`
+ * sentinel. This is the text that must change immediately after a picker choice. */
+function modelDisplay(model: string): string {
+  return model === 'default' ? 'Default' : model;
+}
+
+/** An empty branch means "use the workspace's normal branch". In the compact
+ * launcher this is deliberately presented as Main, not as an invitation to create
+ * an unrelated worktree branch. */
+function branchDisplay(branch: string): string {
+  return branch || 'Main';
+}
+
+/** Compact token count for the context-window popover: 1234 → `1.2k`, 41000 → `41k`. */
+function formatTokens(tokens: number): string {
+  if (tokens < 1000) return String(Math.round(tokens));
+  if (tokens < 10_000) return `${(tokens / 1000).toFixed(1)}k`;
+  if (tokens < 1_000_000) return `${Math.round(tokens / 1000)}k`;
+  return `${(tokens / 1_000_000).toFixed(2)}M`;
+}
+
+/** One plan-usage limit row surfaced by `claude -p "/usage"`. */
+export interface UsageLimit {
+  label: string;
+  pct: number;
+  reset: string;
+}
+
+/**
+ * Parse the `result` text of `claude -p "/usage" --output-format json` into limit
+ * rows. Each limit reads e.g. `Current session: 15% used · resets Jul 17, 7:10pm
+ * (America/Vancouver)`. The trailing `(timezone)` is dropped and the `Current `
+ * prefix trimmed. Kept pure + exported so it is unit-testable from node.
+ */
+export function parseUsageLimits(text: string): UsageLimit[] {
+  const out: UsageLimit[] = [];
+  for (const line of (text ?? '').split('\n')) {
+    const match = line.match(/^\s*(.+?):\s*(\d+)%\s+used\b.*?resets\s+([^\n(]+?)\s*(?:\([^)]*\))?\s*$/i);
+    if (match) out.push({ label: match[1].replace(/^current\s+/i, '').trim(), pct: Number(match[2]), reset: match[3].trim() });
+  }
+  return out;
+}
 
 type InlineBoard = {
   file: TFile;
@@ -30,12 +120,29 @@ function formatCardDate(value: string): string {
 export default class ObsidianVibeKanbanPlugin extends Plugin {
   settings: ObsidianVibeKanbanSettings = { ...DEFAULT_SETTINGS };
   store!: IssueStore;
+  /** Live, re-renderable chat transcripts, keyed by a card's resumable session id.
+   *  Persisted under the plugin's own folder so switching cards never loses the
+   *  history (see transcript-store.ts). */
+  transcripts!: TranscriptStore;
   private healedEventTypes = new Set<string>();
   private healBridge: ClaudeBridge | null = null;
+  /** Short-TTL cache of the account plan-usage limits (`claude -p "/usage"`), shared
+   *  by every card's context popover so opening it is instant after the first fetch. */
+  private usageCache: { at: number; limits: UsageLimit[] } | null = null;
 
   async onload(): Promise<void> {
     await this.loadSettings();
-    this.store = new IssueStore(this.app, this.settings, () => this.saveSettings());
+    this.store = new IssueStore(this.app, this.settings, () => this.saveSettings(), () => this.ensureAgentContextNote());
+    const adapter = this.app.vault.adapter;
+    this.transcripts = new TranscriptStore(
+      {
+        exists: (path) => adapter.exists(path),
+        mkdir: (path) => adapter.mkdir(path),
+        read: (path) => adapter.read(path),
+        write: (path, data) => adapter.write(path, data)
+      },
+      normalizePath(`${this.app.vault.configDir}/plugins/${this.manifest.id}/transcripts`)
+    );
 
     this.addSettingTab(new ObsidianVibeKanbanSettingTab(this.app, this));
     this.registerBasesView(VIBE_KANBAN_BASE_VIEW_TYPE, {
@@ -82,6 +189,9 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     this.registerView(VIBE_KANBAN_AI_VIEW_TYPE, (leaf) => new VibeKanbanAiView(leaf, this));
     this.registerView(VIBE_KANBAN_AGENT_VIEW_TYPE, (leaf) => new VibeKanbanAgentView(leaf, this));
     this.addRibbonIcon('bot', 'Vibe Kanban agent console', () => void this.openAgentConsole());
+    // A dedicated, always-works entry to the project-gated New Session composer,
+    // so starting a new session is one obvious click regardless of the active note.
+    this.addRibbonIcon('square-plus', 'Vibe Kanban: new AI session', () => void this.openNewSessionComposer());
     this.registerMarkdownPostProcessor((el, context) => this.renderIssueCard(el, context.sourcePath));
     // Live Preview (edit mode) renders the same card via a CodeMirror widget.
     this.registerEditorExtension(issueCardEditorExtension(this));
@@ -124,7 +234,7 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     this.addCommand({
       id: 'new-ai-session',
       name: 'Start a new AI session…',
-      callback: () => void this.openAgentConsole()
+      callback: () => void this.openNewSessionComposer()
     });
     this.addCommand({
       id: 'add-note-to-agent-context',
@@ -169,6 +279,16 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
         }
         return true;
       }
+    });
+    this.addCommand({
+      id: 'open-agent-context-note',
+      name: 'Open the agent context note',
+      callback: () => void this.openAgentContextNote()
+    });
+    this.addCommand({
+      id: 'add-agent-context-to-cards',
+      name: 'Add agent context to all issue cards',
+      callback: () => void this.backfillAgentContext()
     });
   }
 
@@ -293,6 +413,25 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
   }
 
   /**
+   * Always open the project-gated "What would you like to work on?" composer,
+   * regardless of the active note. Unlike `openAgentConsole` (which resumes an
+   * active card's chat), this is the explicit "start a NEW session" entry point,
+   * so a card being open never hides the composer.
+   */
+  async openNewSessionComposer(): Promise<void> {
+    const contextPath = this.app.workspace.getActiveFile()?.path ?? '';
+    const existing = this.app.workspace.getLeavesOfType(VIBE_KANBAN_AGENT_VIEW_TYPE);
+    const leaf: WorkspaceLeaf | null = existing[0] ?? this.app.workspace.getRightLeaf(false);
+    if (!leaf) {
+      new Notice('Could not open the Vibe Kanban agent console.');
+      return;
+    }
+    if (!existing.length) await leaf.setViewState({ type: VIBE_KANBAN_AGENT_VIEW_TYPE, active: true, state: { path: '', contextPath } });
+    if (leaf.view instanceof VibeKanbanAgentView) await leaf.view.showComposer(contextPath);
+    await this.app.workspace.revealLeaf(leaf);
+  }
+
+  /**
    * The vault's projects — immediate subfolders of the configured projects root,
    * each with its hub note and card folder. Powers the New Session composer's
    * project gate (every session must belong to a project).
@@ -370,6 +509,57 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     } catch {
       return null;
     }
+  }
+
+  /**
+   * Run a Claude Code slash command non-interactively and return its rendered text.
+   * `claude -p "/usage" --output-format json` executes the command with **no model
+   * turn and no token cost** (num_turns: 0, total_cost_usd: 0) and returns the panel
+   * text in the JSON `result` — the CLI-in-the-background path for pulling usage /
+   * context data. Runs on the subscription (metered/cloud keys stripped), so it's the
+   * same "no API key" guarantee as the chat bridge. Resolves null if unavailable.
+   */
+  private runClaudeSlash(slash: string, sessionId?: string): Promise<string | null> {
+    const spawn = this.nodeSpawn();
+    if (!spawn) return Promise.resolve(null);
+    const args = sessionId && isSessionId(sessionId) ? ['--resume', sessionId] : [];
+    args.push('-p', slash, '--output-format', 'json');
+    const ambient = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {};
+    const cwd = (this.app.vault.adapter as { getBasePath?: () => string }).getBasePath?.();
+    return new Promise((resolve) => {
+      let out = '';
+      let settled = false;
+      const done = (value: string | null) => { if (!settled) { settled = true; resolve(value); } };
+      try {
+        const child = spawn('claude', args, { cwd, env: subscriptionEnv(ambient) });
+        child.stdin?.end();
+        child.stdout?.on('data', (chunk) => { out += chunk.toString(); });
+        child.on('error', () => done(null));
+        child.on('close', () => {
+          try {
+            const parsed = JSON.parse(out) as { result?: unknown };
+            done(typeof parsed.result === 'string' ? parsed.result : null);
+          } catch {
+            done(null);
+          }
+        });
+        window.setTimeout(() => { try { child.kill(); } catch { /* already gone */ } done(null); }, 20_000);
+      } catch {
+        done(null);
+      }
+    });
+  }
+
+  /** Account plan-usage limits from `claude -p "/usage"`, cached ~2 min (account-level,
+   *  identical for every card). Returns the last good value on a transient failure. */
+  private async fetchUsageLimits(): Promise<UsageLimit[] | null> {
+    const now = Date.now();
+    if (this.usageCache && now - this.usageCache.at < 120_000) return this.usageCache.limits;
+    const text = await this.runClaudeSlash('/usage');
+    if (!text) return this.usageCache?.limits ?? null;
+    const limits = parseUsageLimits(text);
+    if (limits.length) this.usageCache = { at: now, limits };
+    return limits.length ? limits : (this.usageCache?.limits ?? null);
   }
 
   /**
@@ -469,6 +659,69 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     this.settings.nextIssueNumber += 1;
     await this.saveSettings();
     return id;
+  }
+
+  /**
+   * The single editable protocol note every card's hidden pointer references —
+   * the "kanban context prompt" Zach asked for. Created from a template if
+   * missing so a pointer never dangles; idempotent, and safe under a race (a
+   * concurrent create is caught and the existing note returned).
+   */
+  async ensureAgentContextNote(): Promise<TFile> {
+    const path = normalizePath(this.settings.agentContextNote || DEFAULT_SETTINGS.agentContextNote);
+    const existing = this.app.vault.getAbstractFileByPath(path);
+    if (existing instanceof TFile) return existing;
+    const folder = path.split('/').slice(0, -1).join('/');
+    if (folder && !this.app.vault.getAbstractFileByPath(folder)) {
+      await this.app.vault.createFolder(folder).catch(() => undefined);
+    }
+    const created = new Date().toISOString();
+    const note = [
+      '---',
+      'vibe-kanban: agent-context',
+      `date created: ${created}`,
+      `date modified: ${created}`,
+      '---',
+      '',
+      defaultAgentContextBody(),
+      ''
+    ].join('\n');
+    try {
+      return await this.app.vault.create(path, note);
+    } catch (error) {
+      const raced = this.app.vault.getAbstractFileByPath(path);
+      if (raced instanceof TFile) return raced;
+      throw error;
+    }
+  }
+
+  /** Open (creating if needed) the shared agent-context protocol note. */
+  async openAgentContextNote(): Promise<void> {
+    const file = await this.ensureAgentContextNote();
+    await this.app.workspace.getLeaf(false).openFile(file);
+  }
+
+  /**
+   * Backfill the hidden agent-context pointer into every existing issue card that
+   * lacks it — for cards created before this feature, or with injection off. Uses
+   * `vault.process` (atomic read-modify-write) and skips cards already carrying it.
+   */
+  async backfillAgentContext(): Promise<void> {
+    await this.ensureAgentContextNote();
+    const issues = await this.store.all();
+    let added = 0;
+    for (const issue of issues) {
+      const file = this.app.vault.getAbstractFileByPath(issue.path);
+      if (!(file instanceof TFile)) continue;
+      let changed = false;
+      await this.app.vault.process(file, (data) => {
+        if (hasAgentContext(data)) return data;
+        changed = true;
+        return insertAgentContextIntoNote(data, this.settings.agentContextNote);
+      });
+      if (changed) added += 1;
+    }
+    new Notice(`Vibe Kanban: added agent context to ${added} card${added === 1 ? '' : 's'}.`);
   }
 
   private openNewIssueModal(filter: BoardFilter, sourcePath = ''): void {
@@ -817,6 +1070,23 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     const heading = head.createDiv({ cls: 'ovk-launch-title' });
     setIcon(heading.createSpan({ cls: 'ovk-launch-icon' }), 'bot');
     heading.createSpan({ text: 'AI session' });
+
+    // Discoverability for the hidden agent-context pointer: a small link beside the
+    // title that opens the shared protocol note, so the human can see and edit how
+    // agents handle every card. The pointer itself stays invisible in the note.
+    if (this.settings.injectAgentContext) {
+      const protocol = head.createEl('button', {
+        cls: 'ovk-launch-protocol',
+        attr: { type: 'button', title: 'Agent working protocol — how the AI should handle this card. Click to open/edit.' }
+      });
+      setIcon(protocol.createSpan({ cls: 'ovk-launch-protocol-icon' }), 'book-open');
+      protocol.createSpan({ text: 'Protocol' });
+      protocol.onclick = (event) => {
+        event.preventDefault();
+        void this.openAgentContextNote();
+      };
+    }
+
     if (hasSession) {
       const chip = head.createSpan({ cls: 'ovk-launch-session', attr: { title: `Bound to session ${session}` } });
       setIcon(chip.createSpan({ cls: 'ovk-launch-session-icon' }), 'link');
@@ -825,20 +1095,38 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
       head.createSpan({ cls: 'ovk-launch-tag', text: 'the note above is the context' });
     }
 
-    // Launch options — only shown when there is no session to resume yet.
-    if (!hasSession && !manual) this.renderLaunchConfig(panel, file, frontmatter);
-
-    const actions = panel.createDiv({ cls: 'ovk-launch-actions' });
+    // The one-line launch bar (Zach's layout: "[PROVIDER] [MODEL] [EFFORT] … [Start
+    // session]"). The config reads as a minimal, clickable sentence on the left;
+    // context ring + primary action sit on the right.
+    const bar = panel.createDiv({ cls: 'ovk-launch-bar' });
+    const words = bar.createDiv({ cls: 'ovk-launch-words' });
+    this.renderProviderWord(words, file, frontmatter, agent);
     if (!manual) {
-      const primary = actions.createEl('button', { cls: 'ovk-launch-button ovk-launch-primary', attr: { type: 'button' } });
+      this.renderModelWord(words, file, frontmatter, agent);
+      this.renderEffortWord(words, file, frontmatter);
+      this.renderBranchWord(words, file, frontmatter);
+    }
+
+    const right = bar.createDiv({ cls: 'ovk-launch-right' });
+    if (manual) {
+      // Manual = "just copy it" — no CLI session, so the one action is the copy.
+      const copyButton = right.createEl('button', { cls: 'ovk-launch-button', attr: { type: 'button' } });
+      setIcon(copyButton.createSpan({ cls: 'ovk-launch-button-icon' }), 'clipboard-copy');
+      copyButton.createSpan({ text: 'Copy agent prompt' });
+      copyButton.onclick = () => void this.copyIssuePrompt(file);
+    } else {
+      this.renderContextDot(right, file, frontmatter, session);
+      const copyIcon = right.createEl('button', {
+        cls: 'ovk-launch-icon-button',
+        attr: { type: 'button', 'aria-label': 'Copy agent prompt', title: 'Copy agent prompt' }
+      });
+      setIcon(copyIcon, 'clipboard-copy');
+      copyIcon.onclick = () => void this.copyIssuePrompt(file);
+      const primary = right.createEl('button', { cls: 'ovk-launch-button ovk-launch-primary', attr: { type: 'button' } });
       setIcon(primary.createSpan({ cls: 'ovk-launch-button-icon' }), hasSession ? 'play' : 'rocket');
       primary.createSpan({ text: hasSession ? 'Resume session' : 'Start session' });
       primary.onclick = () => void (hasSession ? this.openAgentChat(file) : this.startCardSession(file));
     }
-    const copyButton = actions.createEl('button', { cls: 'ovk-launch-button', attr: { type: 'button' } });
-    setIcon(copyButton.createSpan({ cls: 'ovk-launch-button-icon' }), 'clipboard-copy');
-    copyButton.createSpan({ text: 'Copy agent prompt' });
-    copyButton.onclick = () => void this.copyIssuePrompt(file);
 
     const chats = this.collectChatLinks(file);
     if (chats.length) {
@@ -858,72 +1146,314 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
   }
 
   /**
-   * The inline "about to launch" controls (Zach's Vibe Kanban composer, minus the
-   * text box — the note is the text). Agent, model, and effort persist to the
-   * card's frontmatter on change; the new-branch toggle writes `vibe-branch` so the
-   * agent is told to isolate its work on that branch. Each write re-renders the
-   * card, which is why text inputs commit on `change` (blur), not per keystroke.
+   * A minimal clickable "word" in the launch bar — bare text with a hover pill, no
+   * box (Zach: "you can basically just read it, it's so minimal … I can easily just
+   * click any of those words to switch it"). Returns the button so callers can wire
+   * a picker/popover and update its text live.
    */
-  private renderLaunchConfig(panel: HTMLElement, file: TFile, frontmatter: Record<string, unknown> | undefined): void {
-    const agent = (asString(frontmatter?.[ISSUE_PROPERTIES.agent], 'claude-code') || 'claude-code') as AgentKind;
-    const model = asString(frontmatter?.[ISSUE_PROPERTIES.model], 'default');
-    const effort = (asString(frontmatter?.[ISSUE_PROPERTIES.effort], 'high') || 'high') as Effort;
-    const branch = asString(frontmatter?.[ISSUE_PROPERTIES.branch]);
+  private launchWord(parent: HTMLElement, text: string, title: string, extraCls = ''): HTMLButtonElement {
+    const cls = extraCls ? `ovk-launch-word ${extraCls}` : 'ovk-launch-word';
+    const button = parent.createEl('button', { cls, attr: { type: 'button', title } });
+    button.createSpan({ cls: 'ovk-launch-word-text', text });
+    return button;
+  }
 
-    const config = panel.createDiv({ cls: 'ovk-launch-config' });
-    const row = config.createDiv({ cls: 'ovk-launch-row' });
+  private setWordText(word: HTMLElement, text: string): void {
+    const span = word.querySelector<HTMLElement>('.ovk-launch-word-text');
+    if (span) span.setText(text);
+  }
 
-    // agent
-    const agentField = row.createDiv({ cls: 'ovk-launch-field' });
-    setIcon(agentField.createSpan({ cls: 'ovk-launch-field-icon' }), 'bot');
-    const agentSelect = agentField.createEl('select', { cls: 'ovk-launch-select', attr: { title: 'Agent' } });
-    for (const [value, label] of [['claude-code', 'Claude Code'], ['codex', 'Codex'], ['manual', 'Manual']] as const) {
-      agentSelect.createEl('option', { value, text: label });
-    }
-    agentSelect.value = agent;
-    agentSelect.onchange = () => void this.store.update(file, { agent: agentSelect.value as AgentKind });
-
-    // model
-    const modelField = row.createDiv({ cls: 'ovk-launch-field' });
-    setIcon(modelField.createSpan({ cls: 'ovk-launch-field-icon' }), 'cpu');
-    const modelInput = modelField.createEl('input', { cls: 'ovk-launch-model', attr: { type: 'text', placeholder: 'model', title: 'Model', spellcheck: 'false' } });
-    modelInput.value = model;
-    modelInput.onchange = () => void this.store.update(file, { model: modelInput.value.trim() || 'default' });
-
-    // effort slider
-    const effortField = row.createDiv({ cls: 'ovk-launch-field ovk-launch-effort', attr: { title: 'Effort' } });
-    setIcon(effortField.createSpan({ cls: 'ovk-launch-field-icon' }), 'gauge');
-    const slider = effortField.createEl('input', { cls: 'ovk-launch-slider', attr: { type: 'range', min: '0', max: '3', step: '1' } });
-    const idx = EFFORT_SCALE.indexOf(effort);
-    slider.value = String(idx < 0 ? 2 : idx);
-    const effortLabel = effortField.createSpan({ cls: 'ovk-launch-effort-label', text: effort });
-    slider.oninput = () => effortLabel.setText(EFFORT_SCALE[Number(slider.value)] ?? 'high');
-    slider.onchange = () => void this.store.update(file, { effort: EFFORT_SCALE[Number(slider.value)] ?? 'high' });
-
-    // new branch
-    const branchRow = config.createDiv({ cls: 'ovk-launch-branch' });
-    const toggle = branchRow.createEl('label', { cls: 'ovk-launch-checkbox' });
-    const checkbox = toggle.createEl('input', { attr: { type: 'checkbox' } });
-    checkbox.checked = !!branch;
-    setIcon(toggle.createSpan({ cls: 'ovk-launch-branch-icon' }), 'git-branch');
-    toggle.createSpan({ text: 'New branch' });
-    const branchInput = branchRow.createEl('input', {
-      cls: 'ovk-launch-branch-name',
-      attr: { type: 'text', placeholder: 'branch name', title: 'Git branch to work on', spellcheck: 'false' }
-    });
-    branchInput.value = branch || defaultBranchName({ id: asString(frontmatter?.[ISSUE_PROPERTIES.id], file.basename), basename: file.basename });
-    branchInput.disabled = !branch;
-    checkbox.onchange = () => {
-      if (checkbox.checked) {
-        const name = branchInput.value.trim() || defaultBranchName({ id: asString(frontmatter?.[ISSUE_PROPERTIES.id], file.basename), basename: file.basename });
-        void this.store.update(file, { branch: name });
-      } else {
-        void this.store.update(file, { branch: '' });
+  /** Provider word → a compact picker, styled as part of the launcher rather
+   * than as Obsidian's generic context menu. */
+  private renderProviderWord(
+    parent: HTMLElement,
+    file: TFile,
+    frontmatter: Record<string, unknown> | undefined,
+    agent: AgentKind
+  ): void {
+    const label = PROVIDER_LABELS[agent] ?? 'Manual';
+    const word = this.launchWord(parent, label, 'Agent — click to switch');
+    word.onclick = () => {
+      const panel = this.floatingPanel(word, 'ovk-launch-pop ovk-launch-picker');
+      panel.el.createDiv({ cls: 'ovk-launch-picker-title', text: 'Agent' });
+      for (const [value, optionLabel] of PROVIDER_OPTIONS) {
+        const option = this.launchPickerOption(panel.el, optionLabel, value === agent);
+        option.onclick = () => {
+          panel.close();
+          // Re-clamp the effort into the new provider's scale so the card never holds
+          // a level that provider's CLI would reject (e.g. Codex `ultra` → Claude `max`).
+          const effort = clampEffort(asString(frontmatter?.[ISSUE_PROPERTIES.effort], 'high') || 'high', EFFORT_SCALES[value]);
+          this.commitLauncherLabel(file, word, label, PROVIDER_LABELS[value], () => this.store.update(file, { agent: value, effort }));
+        };
       }
     };
-    branchInput.onchange = () => {
-      if (checkbox.checked) void this.store.update(file, { branch: branchInput.value.trim() });
+  }
+
+  /** Model word → an in-context Claude-Code-style model picker. Its label changes
+   * optimistically before the metadata cache redraws the card, so Reading view,
+   * Live Preview, and a still-open popover can never leave a stale model word. */
+  private renderModelWord(parent: HTMLElement, file: TFile, frontmatter: Record<string, unknown> | undefined, agent: AgentKind): void {
+    const model = asString(frontmatter?.[ISSUE_PROPERTIES.model], 'default') || 'default';
+    const label = modelDisplay(model);
+    const word = this.launchWord(parent, label, 'Model — click to switch', model === 'default' ? 'is-muted' : '');
+    word.onclick = () => {
+      const panel = this.floatingPanel(word, 'ovk-launch-pop ovk-launch-picker');
+      panel.el.createDiv({ cls: 'ovk-launch-picker-title', text: 'Models' });
+      const presets = [...(MODEL_PRESETS[agent] ?? ['default'])]; // copy — never mutate the const
+      if (!presets.includes(model)) presets.unshift(model); // keep a stored custom value visible and selectable
+      for (const preset of presets) {
+        const option = this.launchPickerOption(panel.el, modelDisplay(preset), preset === model);
+        option.onclick = () => {
+          panel.close();
+          this.commitLauncherLabel(file, word, label, modelDisplay(preset), () => this.store.update(file, { model: preset }));
+        };
+      }
+      panel.el.createDiv({ cls: 'ovk-launch-picker-separator' });
+      const custom = this.launchPickerOption(panel.el, 'Custom model…', false, 'pencil');
+      custom.onclick = () => {
+        panel.close();
+        this.inlineEdit(word, model === 'default' ? '' : model, 'model name', (value) => {
+          const next = value.trim() || 'default';
+          this.commitLauncherLabel(file, word, label, modelDisplay(next), () => this.store.update(file, { model: next }));
+        });
+      };
     };
+  }
+
+  /** Effort word → a slider popover, hidden until clicked (Zach: "the slider bar is
+   *  hidden until you press it … always faster to smarter, and the word changes"). */
+  private renderEffortWord(parent: HTMLElement, file: TFile, frontmatter: Record<string, unknown> | undefined): void {
+    // The slider offers exactly the effort words the card's provider CLI accepts
+    // (Claude: low…max; Codex: low…ultra). The stored value is clamped into that
+    // scale, so the word and slider position are always valid for this provider.
+    const agent = (asString(frontmatter?.[ISSUE_PROPERTIES.agent], 'claude-code') || 'claude-code') as AgentKind;
+    const scale = EFFORT_SCALES[agent] ?? EFFORT_SCALES['claude-code'];
+    const effort = clampEffort(asString(frontmatter?.[ISSUE_PROPERTIES.effort], 'high') || 'high', scale);
+    const word = this.launchWord(parent, effortDisplay(effort), 'Effort — click for the slider');
+    word.onclick = () => {
+      const panel = this.floatingPanel(word, 'ovk-launch-pop ovk-launch-effortpop');
+      const headRow = panel.el.createDiv({ cls: 'ovk-pop-head' });
+      headRow.createSpan({ text: 'Effort ' });
+      const strong = headRow.createEl('strong', { text: effortDisplay(effort) });
+      const scaleEl = panel.el.createDiv({ cls: 'ovk-effort-scale' });
+      const labels = scaleEl.createDiv({ cls: 'ovk-effort-labels' });
+      labels.createSpan({ cls: 'ovk-effort-end', text: 'Faster' });
+      labels.createSpan({ cls: 'ovk-effort-end', text: 'Smarter' });
+      const sliderShell = scaleEl.createDiv({ cls: 'ovk-effort-slider-shell' });
+      for (let index = 0; index < scale.length; index += 1) sliderShell.createSpan({ cls: 'ovk-effort-tick' });
+      const slider = sliderShell.createEl('input', { cls: 'ovk-effort-slider', attr: { type: 'range', min: '0', max: String(scale.length - 1), step: '1' } });
+      const idx = scale.indexOf(effort);
+      slider.value = String(idx < 0 ? Math.min(2, scale.length - 1) : idx);
+      slider.oninput = () => {
+        const next = scale[Number(slider.value)] ?? effort;
+        strong.setText(effortDisplay(next));
+        this.setWordText(word, effortDisplay(next));
+      };
+      slider.onchange = () => {
+        const next = scale[Number(slider.value)] ?? effort;
+        panel.close();
+        this.commitLauncherLabel(file, word, effortDisplay(effort), effortDisplay(next), () => this.store.update(file, { effort: next }));
+      };
+      window.setTimeout(() => slider.focus(), 0);
+    };
+  }
+
+  /** Branch word — empty still means "use the workspace's current branch"; it is
+   * presented as Main to read as a setting, not as a second primary action. */
+  private renderBranchWord(parent: HTMLElement, file: TFile, frontmatter: Record<string, unknown> | undefined): void {
+    const branch = asString(frontmatter?.[ISSUE_PROPERTIES.branch]);
+    const label = branchDisplay(branch);
+    const word = this.launchWord(parent, label, 'Git branch — click to edit (empty = Main)', branch ? 'ovk-launch-branch-word' : 'is-muted ovk-launch-branch-word');
+    word.onclick = () => this.inlineEdit(word, branch, 'branch name', (value) => {
+      const next = value.trim();
+      this.commitLauncherLabel(file, word, label, branchDisplay(next), () => this.store.update(file, { branch: next }));
+    });
+  }
+
+  /** One row in a launcher's compact picker. The checked state is explicit so the
+   * selected model/agent is legible in the menu as well as in the launcher word. */
+  private launchPickerOption(parent: HTMLElement, text: string, selected: boolean, icon?: string): HTMLButtonElement {
+    const option = parent.createEl('button', {
+      cls: selected ? 'ovk-launch-picker-option is-selected' : 'ovk-launch-picker-option',
+      attr: { type: 'button', role: 'menuitemradio', 'aria-checked': String(selected) }
+    });
+    if (icon) setIcon(option.createSpan({ cls: 'ovk-launch-picker-option-icon' }), icon);
+    option.createSpan({ cls: 'ovk-launch-picker-option-text', text });
+    if (selected) setIcon(option.createSpan({ cls: 'ovk-launch-picker-option-check' }), 'check');
+    return option;
+  }
+
+  /** Persist a changed launcher setting while immediately updating the visible
+   * word. Metadata redraws handle the rest of the card; the direct text change
+   * removes the old delayed/stale-label failure mode. */
+  private commitLauncherLabel(
+    file: TFile,
+    word: HTMLElement,
+    previous: string,
+    next: string,
+    write: () => Promise<void>
+  ): void {
+    this.setWordText(word, next);
+    void write().then(() => this.refreshIssueEditors(file)).catch((error: unknown) => {
+      console.error('Vibe Kanban: could not save session-launcher setting.', error);
+      this.setWordText(word, previous);
+      new Notice('Could not save the session setting.');
+    });
+  }
+
+  /**
+   * Swap a launch word for an inline text input (used by model "Custom…" and branch
+   * rename). Commits on Enter/blur, cancels on Escape. On commit the frontmatter
+   * write re-renders the whole bar, so no manual restore is needed.
+   */
+  private inlineEdit(word: HTMLElement, current: string, placeholder: string, commit: (value: string) => void): void {
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'ovk-launch-word-input';
+    input.spellcheck = false;
+    input.placeholder = placeholder;
+    input.value = current;
+    word.after(input);
+    word.hide();
+    let done = false;
+    const finish = (save: boolean) => {
+      if (done) return;
+      done = true;
+      if (save) {
+        commit(input.value);
+      } else {
+        input.remove();
+        word.show();
+      }
+    };
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') { event.preventDefault(); finish(true); }
+      else if (event.key === 'Escape') { event.preventDefault(); finish(false); }
+    });
+    input.addEventListener('blur', () => finish(true));
+    // Defer focus so it survives a menu close stealing focus back (model "Custom…").
+    window.setTimeout(() => { input.focus(); input.select(); }, 0);
+  }
+
+  /** The context-window ring (Zach: "a little circle I can click to see the context
+   *  window"). Wired to the card session's real token usage from the transcript. */
+  private renderContextDot(parent: HTMLElement, file: TFile, frontmatter: Record<string, unknown> | undefined, session: string): void {
+    const dot = parent.createEl('button', { cls: 'ovk-launch-dot', attr: { type: 'button', 'aria-label': 'Context window', title: 'Context window' } });
+    if (isSessionId(session)) {
+      void this.readSessionUsage(session, asString(frontmatter?.[ISSUE_PROPERTIES.model])).then((usage) => {
+        if (usage) dot.style.setProperty('--ovk-ctx-pct', String(Math.round(usage.pct)));
+      });
+    }
+    dot.onclick = () => void this.openContextPopover(dot, session, asString(frontmatter?.[ISSUE_PROPERTIES.model]));
+  }
+
+  /**
+   * Read the card's session context usage from the live/persisted transcript. The
+   * bridge parses a `usage` timeline entry from Claude's stream-json on each turn;
+   * we sum the latest one into a "tokens in the context window" figure and a percent
+   * of the model's window (1M for a `1m` model, else 200k). Returns null with no
+   * session/usage yet — the popover then shows an honest empty state.
+   */
+  private async readSessionUsage(session: string, model: string): Promise<{ tokens: number; pct: number; limit: number } | null> {
+    if (!isSessionId(session)) return null;
+    const current = this.transcripts.current();
+    const transcript = current && current.session === session ? current : await this.transcripts.load(session);
+    if (!transcript) return null;
+    let usage: Record<string, unknown> | undefined;
+    for (let index = transcript.items.length - 1; index >= 0; index -= 1) {
+      const item = transcript.items[index];
+      if (item.kind === 'entry' && item.entry.kind === 'usage' && item.entry.data) { usage = item.entry.data; break; }
+    }
+    if (!usage) return null;
+    const num = (key: string): number => (typeof usage![key] === 'number' ? (usage![key] as number) : 0);
+    const tokens = num('input_tokens') + num('output_tokens') + num('cache_read_input_tokens') + num('cache_creation_input_tokens');
+    const limit = /1m/i.test(model) ? 1_000_000 : 200_000;
+    return { tokens, limit, pct: Math.min(100, (tokens / limit) * 100) };
+  }
+
+  private async openContextPopover(anchor: HTMLElement, session: string, model: string): Promise<void> {
+    const usage = await this.readSessionUsage(session, model);
+    const panel = this.floatingPanel(anchor, 'ovk-launch-pop ovk-launch-ctxpop', 'right');
+    const row = panel.el.createDiv({ cls: 'ovk-ctx-row' });
+    row.createSpan({ cls: 'ovk-ctx-label', text: 'Context window' });
+    row.createSpan({ cls: 'ovk-ctx-value', text: usage ? `${formatTokens(usage.tokens)}` : '0' });
+    const track = panel.el.createDiv({ cls: 'ovk-ctx-track' });
+    const fill = track.createDiv({ cls: 'ovk-ctx-fill' });
+    fill.style.width = `${usage ? Math.max(2, usage.pct) : 0}%`;
+    if (usage && usage.pct >= 90) fill.addClass('is-hot');
+    panel.el.createDiv({
+      cls: 'ovk-ctx-meta',
+      text: usage
+        ? `${usage.pct.toFixed(usage.pct < 10 ? 1 : 0)}% of a ${formatTokens(usage.limit)}-token window`
+        : 'No session yet — start one to track context.'
+    });
+
+    // Plan usage limits, pulled live from `claude -p "/usage"` in the background
+    // (no model turn, no token cost). Renders a spinner, then the real session/weekly
+    // bars — the data Zach's reference popover shows. Falls back to a hint if the CLI
+    // isn't reachable (e.g. Codex-only card, or claude not on PATH).
+    const section = panel.el.createDiv({ cls: 'ovk-ctx-limits' });
+    section.createDiv({ cls: 'ovk-ctx-limits-head', text: 'Plan usage limits' });
+    const body = section.createDiv({ cls: 'ovk-ctx-limits-body' });
+    body.createSpan({ cls: 'ovk-ctx-loading', text: 'Loading…' });
+    void this.fetchUsageLimits().then((limits) => {
+      body.empty();
+      if (!limits || !limits.length) {
+        const note = body.createDiv({ cls: 'ovk-ctx-note' });
+        note.createSpan({ text: 'Run ' });
+        note.createEl('code', { text: '/usage' });
+        note.createSpan({ text: ' in Claude Code for plan limits.' });
+        return;
+      }
+      for (const limit of limits) {
+        const item = body.createDiv({ cls: 'ovk-ctx-limit' });
+        const top = item.createDiv({ cls: 'ovk-ctx-limit-top' });
+        top.createSpan({ cls: 'ovk-ctx-limit-label', text: limit.label.charAt(0).toUpperCase() + limit.label.slice(1) });
+        top.createSpan({ cls: 'ovk-ctx-limit-pct', text: `${limit.pct}%` });
+        const track = item.createDiv({ cls: 'ovk-ctx-track' });
+        const fill = track.createDiv({ cls: `ovk-ctx-fill${limit.pct >= 90 ? ' is-hot' : ''}` });
+        fill.style.width = `${Math.max(2, limit.pct)}%`;
+        item.createDiv({ cls: 'ovk-ctx-limit-reset', text: `resets ${limit.reset}` });
+      }
+    });
+  }
+
+  /**
+   * A small floating popover anchored under `anchor`, appended to the document body
+   * so it escapes the editor's clipping. Self-dismisses on outside click, Escape,
+   * scroll, or resize. `align` right-aligns it to the anchor (for the context ring).
+   */
+  private floatingPanel(anchor: HTMLElement, cls: string, align: 'left' | 'right' = 'left'): { el: HTMLElement; close: () => void } {
+    const el = document.body.createDiv({ cls });
+    const onDown = (event: PointerEvent) => {
+      const target = event.target as Node;
+      if (!el.contains(target) && !anchor.contains(target)) close();
+    };
+    const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape') { event.preventDefault(); close(); } };
+    const close = () => {
+      el.remove();
+      document.removeEventListener('pointerdown', onDown, true);
+      document.removeEventListener('keydown', onKey, true);
+      window.removeEventListener('resize', close, true);
+      window.removeEventListener('scroll', close, true);
+    };
+    document.addEventListener('pointerdown', onDown, true);
+    document.addEventListener('keydown', onKey, true);
+    window.addEventListener('resize', close, true);
+    window.addEventListener('scroll', close, true);
+    window.requestAnimationFrame(() => {
+      const rect = anchor.getBoundingClientRect();
+      const width = el.offsetWidth;
+      const height = el.offsetHeight;
+      let top = rect.bottom + 6;
+      if (top + height > window.innerHeight - 8) top = Math.max(8, rect.top - 6 - height);
+      let left = align === 'right' ? rect.right - width : rect.left;
+      left = Math.min(Math.max(8, left), window.innerWidth - width - 8);
+      el.style.top = `${top}px`;
+      el.style.left = `${left}px`;
+      el.addClass('is-open');
+    });
+    return { el, close };
   }
 
   private appendContextLink(parent: HTMLElement, raw: string, sourcePath: string): void {

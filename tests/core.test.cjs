@@ -62,3 +62,70 @@ test('buildIssuePrompt injects the new-branch instruction only when a branch is 
   assert.ok(withBranch.includes('create and switch to git branch `ovk-7-task`'));
   assert.ok(withBranch.includes('Git branch: ovk-7-task'));
 });
+
+// ── Hidden agent-context pointer ─────────────────────────────────────────────
+
+test('hiddenAgentContext is a %% comment naming the marker, path, and wikilink', () => {
+  const block = core.hiddenAgentContext('Projects/Obsidian Vibe Kanban/Kanban Agent Context.md');
+  assert.ok(block.startsWith('%%'));
+  assert.ok(block.trimEnd().endsWith('%%'));
+  assert.ok(block.includes(core.AGENT_CONTEXT_MARKER));
+  assert.ok(block.includes('Projects/Obsidian Vibe Kanban/Kanban Agent Context.md'));
+  assert.ok(block.includes('[[Kanban Agent Context]]'));
+  assert.ok(block.includes('vibe-status: in-progress'));
+  assert.ok(block.includes('vibe-status: review'));
+});
+
+test('agentContextLink drops folders and the .md extension', () => {
+  assert.equal(core.agentContextLink('Projects/OVK/Kanban Agent Context.md'), 'Kanban Agent Context');
+  assert.equal(core.agentContextLink('Context'), 'Context');
+});
+
+test('hasAgentContext detects the marker in a note', () => {
+  assert.equal(core.hasAgentContext('nothing here'), false);
+  assert.equal(core.hasAgentContext(core.hiddenAgentContext('X.md')), true);
+});
+
+test('splitFrontmatter separates a leading YAML block from the body', () => {
+  const note = '---\nvibe-kanban: issue\n---\n\nBody line';
+  assert.deepEqual(core.splitFrontmatter(note), { frontmatter: '---\nvibe-kanban: issue\n---\n', body: '\nBody line' });
+  assert.deepEqual(core.splitFrontmatter('Just a body'), { frontmatter: '', body: 'Just a body' });
+});
+
+test('insertAgentContextIntoNote injects below frontmatter, keeps the body, and is idempotent', () => {
+  const ctx = 'Projects/Obsidian Vibe Kanban/Kanban Agent Context.md';
+  const note = '---\nvibe-kanban: issue\nvibe-id: "OVK-7"\n---\n\nDescribe the outcome here.\n';
+  const once = core.insertAgentContextIntoNote(note, ctx);
+  // frontmatter preserved and still first
+  assert.ok(once.startsWith('---\nvibe-kanban: issue\nvibe-id: "OVK-7"\n---\n'));
+  // pointer sits above the original body
+  assert.ok(once.includes(core.AGENT_CONTEXT_MARKER));
+  assert.ok(once.indexOf('%%') < once.indexOf('Describe the outcome here.'));
+  assert.ok(once.includes('Describe the outcome here.'));
+  // running again changes nothing
+  assert.equal(core.insertAgentContextIntoNote(once, ctx), once);
+});
+
+test('insertAgentContextIntoNote handles a note with no frontmatter or empty body', () => {
+  const ctx = 'X.md';
+  const noFm = core.insertAgentContextIntoNote('Bare body', ctx);
+  assert.ok(noFm.startsWith('%%'));
+  assert.ok(noFm.includes('Bare body'));
+  const empty = core.insertAgentContextIntoNote('---\nvibe-kanban: issue\n---\n', ctx);
+  assert.ok(empty.startsWith('---\nvibe-kanban: issue\n---\n'));
+  assert.ok(empty.includes(core.AGENT_CONTEXT_MARKER));
+});
+
+test('firstNonEmptyLine skips the whole hidden comment block, not just its %% lines', () => {
+  const note = '---\nvibe-kanban: issue\n---\n' + core.hiddenAgentContext('X.md') + '\n\nReal first line';
+  assert.equal(core.firstNonEmptyLine(note), 'Real first line');
+});
+
+test('defaultAgentContextBody spells out the status protocol and AI Response format', () => {
+  const body = core.defaultAgentContextBody();
+  assert.ok(body.includes('vibe-status: in-progress'));
+  assert.ok(body.includes('vibe-status: review'));
+  assert.ok(body.includes('AI Response'));
+  assert.ok(body.includes('vibe-description'));
+  assert.ok(body.includes('vibe-preview'));
+});
