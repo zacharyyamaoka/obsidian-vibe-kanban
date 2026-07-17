@@ -16,12 +16,23 @@
   margin: 1em 0;
 }
 
-/* The expanded inline board is widened to the pane and centered by measured
-   margin-left in bases-board.ts (configureWideEmbed) — mode-agnostic, unlike a
-   CSS translateX which centers in the containing block and mis-centers Live
-   Preview. position:relative keeps it a stable offset parent. */
-.ovk-bases-root.ovk-wide-embed {
+/* Inline board breakout — mirrors the user's wide-tables.css snippet so the board
+   widens past the readable column identically in Reading view AND Live Preview.
+   The breakout lives on the embed WRAPPER (its containing block is the readable
+   column), and the viewport-relative cap keeps it on-screen so CM6's editor
+   scroller never clips it. `100%` = the readable column width. */
+:is(.markdown-preview-sizer, .cm-sizer)
+  :is(.internal-embed, .cm-embed-block, .bases-embed):has(.ovk-bases-root) {
+  --ovk-breakout: 340px; /* how far past each reading margin the board may reach */
+  --ovk-margin: 28px;    /* min gap kept from the pane/viewport edge */
+  /* !important: core Bases styles set width/transform on `.bases-embed` with
+     higher priority — override them (the wide-tables snippet does the same). */
   position: relative;
+  left: 50%;
+  transform: translateX(-50%) !important;
+  width: min(calc(100% + 2 * var(--ovk-breakout)), calc(100vw - 2 * var(--ovk-margin))) !important;
+  min-width: 100% !important;
+  max-width: min(calc(100% + 2 * var(--ovk-breakout)), calc(100vw - 2 * var(--ovk-margin))) !important;
 }
 
 .ovk-bases-root .ovk-board {
@@ -743,6 +754,21 @@
   margin-top: 12px;
 }
 
+/* Live Preview (edit mode): the card is a CodeMirror block widget at the top of
+   the editor. Hide the native Properties widget in the sizer while the card is
+   shown; the "Properties" toggle adds .ovk-show-properties to the .cm-editor. */
+.markdown-source-view.mod-cm6 .cm-editor:not(.ovk-show-properties):has(.ovk-card-render) .cm-sizer > .metadata-container {
+  display: none;
+}
+
+.ovk-edit-card {
+  margin: 0.3em 0 1.1em;
+}
+
+.ovk-edit-card .ovk-card-render {
+  margin-bottom: 0;
+}
+
 .ovk-card-render {
   --ovk-border: var(--background-modifier-border);
   --ovk-muted: var(--text-muted);
@@ -1414,8 +1440,12 @@
   padding: 16px 16px 8px;
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 14px;
 }
+/* The timeline scrolls; its entries keep their natural height. Without this, any
+   entry with `overflow: hidden` (e.g. the tool rows, whose auto min-size is then
+   0) gets crushed to a sliver by flex-shrink once the content overflows. */
+.ovk-agent-timeline > * { flex: 0 0 auto; }
 
 /* ── Vibe Kanban / Claude Code-style messages ─────────────────────────────── */
 .ovk-msg { display: flex; flex-direction: column; gap: 6px; }
@@ -1464,27 +1494,90 @@
 /* Claude — clean flowing text, no heavy card */
 .ovk-msg-assistant .ovk-msg-avatar { color: var(--interactive-accent); }
 
-/* Thinking — dim, italic */
-.ovk-msg-reasoning .ovk-msg-name,
-.ovk-msg-reasoning .ovk-msg-body { color: var(--ovk-faint); }
-.ovk-msg-reasoning .ovk-msg-body { font-style: italic; }
+/* Claude reply rendered as Markdown — flowing text, tight block spacing */
+.ovk-msg-body.ovk-md { white-space: normal; }
+.ovk-msg-body.ovk-md > :first-child { margin-top: 0; }
+.ovk-msg-body.ovk-md > :last-child { margin-bottom: 0; }
+.ovk-msg-body.ovk-md p,
+.ovk-msg-body.ovk-md pre,
+.ovk-msg-body.ovk-md ul,
+.ovk-msg-body.ovk-md ol { margin: 0 0 8px; }
+.ovk-msg-body.ovk-md ul,
+.ovk-msg-body.ovk-md ol { padding-left: 20px; }
+.ovk-msg-body.ovk-md pre { padding: 8px 10px; border-radius: 7px; overflow: auto; }
 
-/* Tool — compact mono block with a left accent */
-.ovk-msg-tool .ovk-msg-body {
-  margin-left: 32px;
-  padding: 8px 10px;
-  padding-left: 10px;
-  border: 1px solid var(--ovk-border);
-  border-left: 2px solid color-mix(in srgb, var(--interactive-accent) 45%, var(--ovk-border));
-  border-radius: 7px;
-  background: var(--background-secondary);
-  font-family: var(--font-monospace);
-  font-size: calc(var(--font-ui-smaller));
-  max-height: 240px;
-  overflow: auto;
+/* Thinking — a collapsed, muted disclosure. Available (Cursor keeps it), never loud. */
+.ovk-think { margin-left: 4px; }
+.ovk-think > summary {
+  display: inline-flex; align-items: center; gap: 6px;
+  color: var(--ovk-faint); font-size: var(--font-ui-smaller); font-style: italic;
+  cursor: var(--cursor); list-style: none; user-select: none; padding: 1px 0;
 }
-.ovk-msg-tool[data-status="error"] .ovk-msg-body { border-left-color: var(--color-red, #e05a4f); }
-.ovk-msg-usage .ovk-msg-body { color: var(--ovk-faint); font-size: var(--font-ui-smaller); }
+.ovk-think > summary::-webkit-details-marker { display: none; }
+.ovk-think > summary::before { content: '\203A'; font-style: normal; font-size: 11px; opacity: 0.7; }
+.ovk-think[open] > summary::before { content: '\2304'; }
+.ovk-think-icon { display: inline-flex; }
+.ovk-think-icon svg { width: 13px; height: 13px; }
+.ovk-think-body {
+  margin: 6px 0 0 18px; padding-left: 10px;
+  border-left: 2px solid var(--ovk-border);
+  color: var(--ovk-faint); font-style: italic; font-size: var(--font-ui-smaller);
+  line-height: 1.55; white-space: pre-wrap; word-break: break-word;
+}
+
+/* Tool — one expandable row: icon · verb · target. Firehose lives inside, collapsed. */
+.ovk-tool {
+  border: 1px solid var(--ovk-border); border-radius: 7px;
+  background: var(--background-secondary); overflow: hidden;
+}
+.ovk-tool > summary {
+  display: flex; align-items: center; gap: 8px;
+  padding: 5px 9px; cursor: var(--cursor); list-style: none; user-select: none;
+  font-size: var(--font-ui-smaller);
+}
+.ovk-tool > summary::-webkit-details-marker { display: none; }
+.ovk-tool-icon { display: inline-flex; color: var(--ovk-muted); flex: none; }
+.ovk-tool-icon svg { width: 13px; height: 13px; }
+.ovk-tool-verb { color: var(--text-normal); font-weight: 600; flex: none; }
+.ovk-tool-target {
+  color: var(--ovk-muted); font-family: var(--font-monospace);
+  font-size: calc(var(--font-ui-smaller) - 1px);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1 1 auto; min-width: 0;
+}
+.ovk-tool-dot { margin-left: auto; flex: none; }
+.ovk-tool[data-status="error"] { border-color: color-mix(in srgb, var(--color-red, #e05a4f) 55%, var(--ovk-border)); }
+.ovk-tool[data-status="error"] .ovk-tool-verb { color: var(--color-red, #e05a4f); }
+.ovk-tool-detail {
+  border-top: 1px solid var(--ovk-border); padding: 8px 10px;
+  display: flex; flex-direction: column; gap: 8px; background: var(--background-primary);
+}
+.ovk-tool-input, .ovk-tool-output {
+  margin: 0; max-height: 260px; overflow: auto;
+  font-family: var(--font-monospace); font-size: calc(var(--font-ui-smaller) - 1px);
+  line-height: 1.45; white-space: pre-wrap; word-break: break-word; color: var(--ovk-muted);
+}
+.ovk-tool-output { border-top: 1px dashed var(--ovk-border); padding-top: 8px; color: var(--text-normal); }
+.ovk-tool-input:empty, .ovk-tool-output:empty { display: none; }
+
+/* Step rows (thinking / tools) sit close together — the timeline gap is for messages */
+.ovk-tool + .ovk-tool,
+.ovk-tool + .ovk-think,
+.ovk-think + .ovk-tool,
+.ovk-think + .ovk-think { margin-top: -8px; }
+
+/* Token usage — a subtle footer chip, not a bubble */
+.ovk-usage-line {
+  display: inline-flex; align-items: center; gap: 5px;
+  color: var(--ovk-faint); font-size: calc(var(--font-ui-smaller) - 1px);
+  font-variant-numeric: tabular-nums;
+}
+.ovk-usage-icon { display: inline-flex; }
+.ovk-usage-icon svg { width: 12px; height: 12px; }
+
+/* Approval resolved — a compact outcome line replacing the buttons */
+.ovk-approval-resolved { display: inline-flex; align-items: center; gap: 6px; color: var(--ovk-muted); font-size: var(--font-ui-smaller); }
+.ovk-approval-resolvedicon { display: inline-flex; }
+.ovk-approval-resolvedicon svg { width: 14px; height: 14px; }
 
 /* Approval — accent card, actions directly under the input (no empty gap) */
 .ovk-msg-approval .ovk-msg-body {
@@ -1530,6 +1623,7 @@
 
 /* composer */
 .ovk-agent-composer {
+  position: relative;
   border-top: 1px solid var(--ovk-border);
   padding: 10px 14px 12px;
   display: flex;
@@ -1563,6 +1657,88 @@
 }
 .ovk-agent-send:hover { background: var(--interactive-accent-hover); }
 
+/* context toolbar — pinned note chips + add-context doors (Cursor / copilot) */
+.ovk-ctx-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+.ovk-ctx-chips { display: flex; flex-wrap: wrap; gap: 5px; flex: 1 1 auto; min-width: 0; }
+.ovk-ctx-chips.is-empty { display: none; }
+.ovk-ctx-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 1px 5px 1px 6px;
+  border: 1px solid var(--ovk-border);
+  border-radius: 6px;
+  background: var(--background-secondary);
+  color: var(--text-muted);
+  font-size: calc(var(--font-ui-smaller) - 1px);
+}
+.ovk-ctx-chip.is-sent { border-color: color-mix(in srgb, var(--interactive-accent) 45%, var(--ovk-border)); color: var(--text-normal); }
+.ovk-ctx-chip-icon { display: inline-flex; color: var(--ovk-muted); }
+.ovk-ctx-chip-icon svg { width: 12px; height: 12px; }
+.ovk-ctx-chip.is-sent .ovk-ctx-chip-icon { color: var(--interactive-accent); }
+.ovk-ctx-chip-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 180px; }
+.ovk-ctx-chip-x { display: inline-flex; margin-left: 1px; border-radius: 4px; cursor: var(--cursor); opacity: 0.55; }
+.ovk-ctx-chip-x:hover { opacity: 1; background: var(--background-modifier-hover); }
+.ovk-ctx-chip-x svg { width: 12px; height: 12px; }
+.ovk-ctx-tools { display: flex; gap: 6px; margin-left: auto; }
+.ovk-ctx-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--ovk-border);
+  border-radius: 6px;
+  background: var(--background-primary);
+  color: var(--text-muted);
+  font-size: calc(var(--font-ui-smaller) - 1px);
+  cursor: var(--cursor);
+}
+.ovk-ctx-btn:hover { color: var(--text-normal); background: var(--background-modifier-hover); }
+.ovk-ctx-btn-icon { display: inline-flex; }
+.ovk-ctx-btn-icon svg { width: 13px; height: 13px; }
+
+/* the [[ / @ note picker popup, anchored above the textarea */
+.ovk-mention-pop {
+  position: absolute;
+  z-index: 30;
+  max-height: 230px;
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid var(--ovk-border);
+  border-radius: 8px;
+  background: var(--background-primary);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+}
+.ovk-mention-head {
+  padding: 3px 8px 5px;
+  color: var(--ovk-faint);
+  font-size: calc(var(--font-ui-smaller) - 1px);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.ovk-mention-row {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  cursor: var(--cursor);
+}
+.ovk-mention-row.is-active { background: var(--background-modifier-hover); }
+.ovk-mention-icon { display: inline-flex; align-self: center; color: var(--ovk-muted); }
+.ovk-mention-icon svg { width: 14px; height: 14px; }
+.ovk-mention-name { color: var(--text-normal); font-size: var(--font-ui-small); white-space: nowrap; }
+.ovk-mention-path {
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ovk-faint);
+  font-size: calc(var(--font-ui-smaller) - 1px);
+}
+
 /* raw provider events drawer (drift is visible, never silent) */
 .ovk-agent-raw { border-top: 1px solid var(--ovk-border); padding: 6px 14px; font-size: calc(var(--font-ui-smaller) - 1px); }
 .ovk-agent-raw > summary { color: var(--ovk-faint); cursor: var(--cursor); list-style: revert; user-select: none; }
@@ -1570,3 +1746,162 @@
 .ovk-agent-raw-body { max-height: 180px; overflow: auto; margin-top: 6px; }
 .ovk-agent-raw-line { margin: 0 0 2px; padding: 2px 4px; font-family: var(--font-monospace); color: var(--ovk-muted); white-space: pre-wrap; word-break: break-word; }
 .ovk-agent-raw-line.is-unknown { color: var(--color-orange, #e08c3e); background: color-mix(in srgb, var(--color-orange, #e08c3e) 10%, transparent); }
+
+/* ── "What would you like to work on?" — project-gated New Session composer ─── */
+.ovk-new {
+  --ovk-border: var(--background-modifier-border);
+  --ovk-muted: var(--text-muted);
+  --ovk-faint: var(--text-faint);
+  --ovk-hover: var(--background-modifier-hover);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-height: 100%;
+  padding: 16px 16px 22px;
+  font-family: var(--font-interface);
+}
+
+.ovk-new-crumb {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--ovk-faint);
+  font-family: var(--font-monospace);
+  font-size: calc(var(--font-ui-smaller) - 1px);
+}
+.ovk-new-crumb-project { color: var(--ovk-muted); }
+.ovk-new-crumb-sep { opacity: 0.6; }
+
+.ovk-new-title {
+  margin: 0;
+  color: var(--text-normal);
+  font-size: var(--font-ui-large);
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.ovk-new-box {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--ovk-border);
+  border-radius: 10px;
+  background: var(--background-primary);
+}
+
+.ovk-new-agentrow { display: flex; align-items: center; gap: 7px; }
+.ovk-new-agent-icon { display: inline-flex; color: var(--ovk-muted); }
+.ovk-new-agent-icon svg { width: 15px; height: 15px; }
+.ovk-new-agent { min-height: 26px; padding: 0 6px; border: 1px solid var(--ovk-border); border-radius: 6px; background: var(--background-primary); color: var(--text-normal); font-size: var(--font-ui-smaller); }
+
+.ovk-new-task {
+  width: 100%;
+  resize: vertical;
+  min-height: 62px;
+  padding: 8px 2px;
+  border: none;
+  background: transparent;
+  color: var(--text-normal);
+  font-family: var(--font-interface);
+  font-size: var(--font-ui-small);
+  line-height: 1.5;
+}
+.ovk-new-task:focus { outline: none; }
+
+.ovk-new-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  padding-top: 8px;
+  border-top: 1px solid var(--ovk-border);
+}
+
+.ovk-new-model,
+.ovk-new-repo {
+  min-height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--ovk-border);
+  border-radius: 6px;
+  background: var(--background-primary);
+  color: var(--text-normal);
+  font-size: calc(var(--font-ui-smaller) - 1px);
+}
+.ovk-new-model { width: 78px; }
+.ovk-new-repo { flex: 1 1 120px; min-width: 90px; font-family: var(--font-monospace); }
+
+.ovk-new-effort {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--ovk-border);
+  border-radius: 6px;
+  color: var(--ovk-muted);
+}
+.ovk-new-effort-icon { display: inline-flex; }
+.ovk-new-effort-icon svg { width: 13px; height: 13px; }
+.ovk-new-effort-slider { width: 66px; accent-color: var(--interactive-accent); }
+.ovk-new-effort-label { min-width: 42px; font-size: calc(var(--font-ui-smaller) - 1px); font-variant-numeric: tabular-nums; }
+
+.ovk-new-project {
+  min-height: 28px;
+  padding: 0 8px;
+  border: 1px solid color-mix(in srgb, var(--interactive-accent) 40%, var(--ovk-border));
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--interactive-accent) 7%, var(--background-primary));
+  color: var(--text-normal);
+  font-size: calc(var(--font-ui-smaller) - 1px);
+}
+
+.ovk-new-create {
+  margin-left: auto;
+  min-height: 28px;
+  padding: 0 16px;
+  border: 1px solid var(--interactive-accent);
+  border-radius: 6px;
+  color: var(--text-on-accent);
+  background: var(--interactive-accent);
+  font-size: var(--font-ui-smaller);
+  font-weight: 600;
+  cursor: var(--cursor);
+}
+.ovk-new-create:hover:not(:disabled) { background: var(--interactive-accent-hover); }
+.ovk-new-create:disabled { opacity: 0.45; cursor: not-allowed; }
+
+.ovk-new-hint {
+  color: var(--ovk-faint);
+  font-size: var(--font-ui-smaller);
+  line-height: 1.4;
+}
+.ovk-new-hint.is-hidden { display: none; }
+
+.ovk-new-recent {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: auto;
+  padding-top: 12px;
+  border-top: 1px solid var(--ovk-border);
+}
+.ovk-new-recent-label { color: var(--ovk-muted); font-size: var(--font-ui-smaller); font-weight: 600; margin-bottom: 3px; }
+.ovk-new-recent-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 7px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-normal);
+  font-size: var(--font-ui-smaller);
+  text-align: left;
+  cursor: var(--cursor);
+}
+.ovk-new-recent-row:hover { background: var(--ovk-hover); }
+.ovk-new-recent-id { color: var(--ovk-faint); font-family: var(--font-monospace); font-size: calc(var(--font-ui-smaller) - 1px); flex: none; }
+.ovk-new-recent-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }

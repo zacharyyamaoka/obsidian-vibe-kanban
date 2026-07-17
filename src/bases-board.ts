@@ -116,80 +116,16 @@ export class VibeKanbanBasesView extends BasesView {
   }
 
   private configureWideEmbed(): void {
-    const setStyle = (element: HTMLElement, property: string, value: string): void => {
-      if (element.style.getPropertyValue(property) !== value) element.style.setProperty(property, value);
-    };
-    const clearStyle = (element: HTMLElement, property: string): void => {
-      if (element.style.getPropertyValue(property)) element.style.removeProperty(property);
-    };
-    const reset = () => {
-      this.root.removeClass('ovk-wide-embed');
-      clearStyle(this.root, 'width');
-      clearStyle(this.root, 'max-width');
-      clearStyle(this.root, 'margin-left');
-    };
-    const apply = () => {
-      // Re-query the whole chain every run: a Bases embed in Live Preview is
-      // inserted AFTER onDataUpdated fires and is detached/reattached as CM6
-      // virtualizes, so anything cached at setup time goes stale. Only widen when
-      // we are genuinely an attached `.internal-embed`; the tab (file) view has
-      // no embed host and keeps its native full-pane layout.
-      const viewContent = this.root.closest('.view-content') as HTMLElement | null;
-      const baseView = this.root.parentElement as HTMLElement | null;
-      const embed = this.root.closest('.internal-embed') as HTMLElement | null;
-      const leaf = this.root.closest('.workspace-leaf-content') as HTMLElement | null;
-      if (!embed || !baseView || !viewContent) { reset(); return; }
-      // Live Preview (CM6): the editor's `.cm-scroller` has `overflow-x: auto`,
-      // which clips any content positioned left of the readable-line column —
-      // and CSS coerces `overflow-x: visible` back to auto while `overflow-y`
-      // scrolls, so it can't be un-clipped without breaking editor scrolling.
-      // A centered pane-width breakout therefore loses its left columns there.
-      // So only break out in Reading view; in Live Preview keep the board at the
-      // text-column width and let its own columns scroll horizontally inside.
-      if (this.root.closest('.cm-editor')) { reset(); return; }
-      const availableWidth = Math.min(viewContent.clientWidth, leaf?.clientWidth ?? viewContent.clientWidth);
-      if (!availableWidth) return;
-      // `.cm-content > *` owns margins in Live Preview, so a negative margin gets
-      // overridden. Keep the native-width embed host as the centering anchor and
-      // expand our own renderer around it: width = full pane, then CSS
-      // `left:50%; translateX(-50%)` centers it in the pane (see styles.css).
-      clearStyle(embed, 'width');
-      clearStyle(embed, 'max-width');
-      clearStyle(embed, 'margin-left');
-      setStyle(embed, 'overflow', 'visible');
-      clearStyle(baseView, 'width');
-      clearStyle(baseView, 'max-width');
-      setStyle(baseView, 'overflow', 'visible');
-      this.root.addClass('ovk-wide-embed');
-      const width = Math.min(1540, Math.max(1, availableWidth - 32));
-      setStyle(this.root, 'width', `${width}px`);
-      setStyle(this.root, 'max-width', 'none');
-      // Center in the PANE from measured geometry. Reading view and Live Preview
-      // give the embed different containing blocks (reading-width sizer vs. the
-      // full-width `.cm-content`), so a CSS `translateX(-50%)` — which centers in
-      // the containing block — mis-centers Live Preview at wide widths (columns
-      // clip off the left edge). Setting margin-left from the real pane rect is
-      // correct in both. Clear it first so `naturalLeft` is the un-shifted origin.
-      clearStyle(this.root, 'margin-left');
-      const paneLeft = viewContent.getBoundingClientRect().left;
-      const naturalLeft = this.root.getBoundingClientRect().left - paneLeft;
-      const targetLeft = Math.max(0, (availableWidth - width) / 2);
-      setStyle(this.root, 'margin-left', `${Math.round(targetLeft - naturalLeft)}px`);
-    };
-    apply();
-    // Self-heal across the async attach: retry on the next frames so a late DOM
-    // insertion (Live Preview / Bases) still widens without a manual resize.
-    requestAnimationFrame(apply);
-    window.setTimeout(apply, 60);
-    window.setTimeout(apply, 200);
-    // Track pane/leaf resize. Observe a stable ancestor when present, else the
-    // root itself so a later attach/resize still re-runs apply.
-    const observeTarget = (this.root.closest('.view-content') as HTMLElement | null)
-      ?? (this.root.closest('.workspace-leaf-content') as HTMLElement | null)
-      ?? this.root;
-    if (!this.resizeObserver) this.resizeObserver = new ResizeObserver(apply);
-    else this.resizeObserver.disconnect();
-    this.resizeObserver.observe(observeTarget);
+    // The breakout is handled purely in CSS now (see styles.css — it mirrors the
+    // user's wide-tables.css snippet: break out the embed WRAPPER with a
+    // viewport-capped width). That works identically in Reading view and Live
+    // Preview and is never clipped by CM6's editor scroller, so no JS width
+    // juggling is needed. Just clear any inline styles an older build left behind
+    // so they don't fight the stylesheet.
+    this.root.removeClass('ovk-wide-embed');
+    for (const prop of ['width', 'max-width', 'margin-left']) {
+      this.root.style.removeProperty(prop);
+    }
   }
 
   private async render(): Promise<void> {

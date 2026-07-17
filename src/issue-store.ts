@@ -105,14 +105,21 @@ export class IssueStore {
     return { kind: 'file', extension: normalizeExtension(target.extension), label: target.name, path: target.path };
   }
 
-  async create(input: NewIssueInput): Promise<TFile> {
-    await this.ensureFolder(this.settings.issueFolder);
+  /**
+   * Create a new card note. `folderOverride` lets a caller write the card into a
+   * specific folder — used by the project-gated New Session composer to place a
+   * session's card in its project's own "Kanban cards" folder — while the default
+   * remains the configured issue folder.
+   */
+  async create(input: NewIssueInput, folderOverride?: string): Promise<TFile> {
+    const folder = (folderOverride ?? this.settings.issueFolder).trim() || this.settings.issueFolder;
+    await this.ensureFolder(folder);
     const allIssues = await this.all();
     const id = `${this.settings.idPrefix}-${this.settings.nextIssueNumber}`;
     this.settings.nextIssueNumber += 1;
     await this.persistSettings();
     const file = await this.app.vault.create(
-      await this.uniquePath(this.settings.issueFolder, safeFilename(input.title)),
+      await this.uniquePath(folder, safeFilename(input.title)),
       this.renderNewIssue(id, input, nextOrder(allIssues, input.status))
     );
     return file;

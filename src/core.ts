@@ -236,6 +236,141 @@ export function issueAgentContract(): string {
   ].join('\n');
 }
 
+// ── Context ergonomics (obsidian-copilot `[[` / Cursor `@` mentions) ─────────
+// The chat composer lets you attach vault notes as context the way you already
+// think in Obsidian: type `[[` (or `@`) to fuzzy-pick a note, see it as a
+// removable chip, and the agent is told to read it. These pure helpers do the
+// trigger detection, ranking, link extraction, and context-block assembly so the
+// behaviour is deterministic and unit-tested; the DOM wiring lives in
+// mention-suggest.ts / agent-chat-view.ts.
+
+export interface MentionTrigger {
+  /** The literal that opened the picker. */
+  trigger: '[[' | '@';
+  /** Text typed after the trigger, up to the caret. */
+  query: string;
+  /** Index in the source string where the trigger literal begins. */
+  start: number;
+}
+
+/**
+ * Detect an active mention token immediately before the caret. Returns the
+ * `[[…` link the user is mid-typing (note names may contain spaces, so only a
+ * closing `]` / newline ends it) or a Cursor-style `@word` (whitespace ends it,
+ * and it must sit on a word boundary so `foo@bar` is never a trigger). `[[` wins
+ * when both could match. Null when the caret is not inside a mention.
+ */
+export function detectMentionQuery(text: string, caret: number): MentionTrigger | null {
+  const before = text.slice(0, Math.max(0, Math.min(caret, text.length)));
+  const open = before.lastIndexOf('[[');
+  if (open !== -1) {
+    const between = before.slice(open + 2);
+    if (!between.includes(']') && !between.includes('\n')) {
+      return { trigger: '[[', query: between, start: open };
+    }
+  }
+  const at = before.lastIndexOf('@');
+  if (at !== -1) {
+    const prev = at === 0 ? '' : before[at - 1];
+    const onBoundary = at === 0 || /[\s(\[>]/.test(prev);
+    const between = before.slice(at + 1);
+    if (onBoundary && between.length <= 80 && !/\s/.test(between) && !between.includes('@')) {
+      return { trigger: '@', query: between, start: at };
+    }
+  }
+  return null;
+}
+
+/**
+ * Score a fuzzy match of `query` against `target`; higher is better, null means
+ * no match. Exact / prefix / substring beat a scattered subsequence, and shorter
+ * targets win ties so `Task` ranks above `Task backlog archive`.
+ */
+export function fuzzyScore(query: string, target: string): number | null {
+  const q = query.toLowerCase().trim();
+  const t = target.toLowerCase();
+  if (!q) return 0;
+  if (t === q) return 1000;
+  if (t.startsWith(q)) return 600 - t.length;
+  const idx = t.indexOf(q);
+  if (idx !== -1) return 400 - idx - t.length * 0.1;
+  let ti = 0;
+  let gaps = 0;
+  for (const ch of q) {
+    const found = t.indexOf(ch, ti);
+    if (found === -1) return null;
+    if (found > ti) gaps += 1;
+    ti = found + 1;
+  }
+  return 150 - gaps * 2 - t.length * 0.1;
+}
+
+export interface MentionItem {
+  basename: string;
+  path: string;
+}
+
+/**
+ * Rank note candidates for the mention picker. An empty query returns the head
+ * of the list unchanged (the caller pre-sorts by recency, so this surfaces
+ * recent notes first, like Copilot). Matches score against the basename first,
+ * then the path (slightly penalised so a title hit beats a folder hit).
+ */
+export function rankMentions<T extends MentionItem>(query: string, items: T[], limit = 8): T[] {
+  if (!query.trim()) return items.slice(0, limit);
+  const scored: { item: T; score: number }[] = [];
+  for (const item of items) {
+    const byName = fuzzyScore(query, item.basename);
+    const byPath = fuzzyScore(query, item.path);
+    const score = Math.max(byName ?? -Infinity, byPath === null ? -Infinity : byPath - 60);
+    if (Number.isFinite(score)) scored.push({ item, score });
+  }
+  scored.sort((a, b) => b.score - a.score);
+  return scored.slice(0, limit).map((entry) => entry.item);
+}
+
+/**
+ * Pull the note targets out of every `[[wikilink]]` in a message, stripping the
+ * `!` embed prefix, a `|alias`, and a `#heading`/`^block`. Deduplicated, order
+ * preserved. Used so notes the user types inline still become agent context.
+ */
+export function extractWikiLinks(text: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const re = /!?\[\[([^\]\n]+?)\]\]/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) {
+    const target = (match[1].split('|')[0] ?? '').split('#')[0].split('^')[0].trim();
+    if (target && !seen.has(target)) {
+      seen.add(target);
+      out.push(target);
+    }
+  }
+  return out;
+}
+
+export interface ContextEntry {
+  /** Wikilink label shown back to the user (`[[link]]`). */
+  link: string;
+  /** Absolute (or vault-relative) path the agent should read. */
+  path: string;
+}
+
+/**
+ * The context section prepended to a message when notes are attached. It hands
+ * the agent the wikilink identity plus a concrete path so a filesystem-capable
+ * CLI (Claude Code / Codex) can read the note regardless of its working
+ * directory. Empty string when nothing is attached, so the caller can skip it.
+ */
+export function buildContextBlock(entries: ContextEntry[]): string {
+  if (!entries.length) return '';
+  return [
+    '## Attached context',
+    'The user attached these Obsidian notes as context for this message. Read any that are relevant before responding:',
+    ...entries.map((entry) => `- [[${entry.link}]] — ${entry.path}`)
+  ].join('\n');
+}
+
 /**
  * A copy-paste-ready brief for a bring-your-own agent. Fully deterministic so it
  * can be unit-tested and shown verbatim in the AI side panel: the human sees

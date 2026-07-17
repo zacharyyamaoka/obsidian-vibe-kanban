@@ -1,10 +1,14 @@
 import { Keymap, MarkdownView, Notice, Platform, Plugin, TFile, TFolder, WorkspaceLeaf, normalizePath, setIcon } from 'obsidian';
 import { VIBE_KANBAN_AGENT_VIEW_TYPE, VibeKanbanAgentView } from './agent-chat-view';
+import { ClaudeBridge, buildSelfHealPrompt, subscriptionEnv, type SpawnLike } from './agent-bridge';
 import { VIBE_KANBAN_AI_VIEW_TYPE, VibeKanbanAiView } from './ai-view';
 import { isSessionId, newSessionId, resumePlan, sessionShellCommand, startPlan, terminalArgv } from './agent-session';
 import { VIBE_KANBAN_BASE_VIEW_TYPE, VibeKanbanBasesView } from './bases-board';
 import { inlineBoardEmbed, joinVaultPath, parentFolder, renderVibeKanbanBase, safeBoardName } from './board-template';
+import { discoverProjects, type ProjectRef } from './projects';
+import type { EditorView } from '@codemirror/view';
 import { agentLabel, asString, asStringList, buildIssuePrompt, isAiChatLink, priorityLabel, stripWikiSyntax } from './core';
+import { issueCardEditorExtension, refreshCardEffect } from './edit-card';
 import { IssueStore } from './issue-store';
 import { NewBoardModal, NewIssueModal } from './modals';
 import { DEFAULT_SETTINGS, ObsidianVibeKanbanSettingTab } from './settings';
@@ -23,6 +27,8 @@ function formatCardDate(value: string): string {
 export default class ObsidianVibeKanbanPlugin extends Plugin {
   settings: ObsidianVibeKanbanSettings = { ...DEFAULT_SETTINGS };
   store!: IssueStore;
+  private healedEventTypes = new Set<string>();
+  private healBridge: ClaudeBridge | null = null;
 
   async onload(): Promise<void> {
     await this.loadSettings();
@@ -74,6 +80,9 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     this.registerView(VIBE_KANBAN_AGENT_VIEW_TYPE, (leaf) => new VibeKanbanAgentView(leaf, this));
     this.addRibbonIcon('bot', 'Vibe Kanban agent console', () => void this.openAgentConsole());
     this.registerMarkdownPostProcessor((el, context) => this.renderIssueCard(el, context.sourcePath));
+    // Live Preview (edit mode) renders the same card via a CodeMirror widget.
+    this.registerEditorExtension(issueCardEditorExtension(this));
+    this.registerEvent(this.app.metadataCache.on('changed', (file) => this.refreshIssueEditors(file)));
     this.addCommand({
       id: 'new-issue',
       name: 'Create standalone Vibe Kanban issue',
@@ -106,6 +115,21 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
         const file = this.app.workspace.getActiveFile();
         if (!file || !this.isIssueFile(file)) return false;
         if (!checking) void this.runCardSession(file);
+        return true;
+      }
+    });
+    this.addCommand({
+      id: 'new-ai-session',
+      name: 'Start a new AI session…',
+      callback: () => void this.openAgentConsole()
+    });
+    this.addCommand({
+      id: 'add-note-to-agent-context',
+      name: 'Add current note to agent context',
+      checkCallback: (checking) => {
+        const view = this.agentView();
+        if (!view || !this.app.workspace.getActiveFile()) return false;
+        if (!checking) view.addCurrentNoteToContext();
         return true;
       }
     });
@@ -199,6 +223,14 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
    * Open the in-panel copilot chat for a card — the Cursor-style session. Drives
    * the installed `claude` CLI (no API key) bound to the card's resumable session.
    */
+  /** The open agent console view, if any — used by context/insert commands. */
+  agentView(): VibeKanbanAgentView | null {
+    for (const leaf of this.app.workspace.getLeavesOfType(VIBE_KANBAN_AGENT_VIEW_TYPE)) {
+      if (leaf.view instanceof VibeKanbanAgentView) return leaf.view;
+    }
+    return null;
+  }
+
   async openAgentChat(file: TFile): Promise<void> {
     const existing = this.app.workspace.getLeavesOfType(VIBE_KANBAN_AGENT_VIEW_TYPE);
     const leaf: WorkspaceLeaf | null = existing[0] ?? this.app.workspace.getRightLeaf(false);
@@ -221,14 +253,94 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
       await this.openAgentChat(active);
       return;
     }
+    // No card in focus → the project-gated "New session" composer. Pass the active
+    // note so a session started inside a project folder auto-assigns that project.
+    const contextPath = active?.path ?? '';
     const existing = this.app.workspace.getLeavesOfType(VIBE_KANBAN_AGENT_VIEW_TYPE);
     const leaf: WorkspaceLeaf | null = existing[0] ?? this.app.workspace.getRightLeaf(false);
     if (!leaf) {
       new Notice('Could not open the Vibe Kanban agent console.');
       return;
     }
-    if (!existing.length) await leaf.setViewState({ type: VIBE_KANBAN_AGENT_VIEW_TYPE, active: true });
+    if (!existing.length) await leaf.setViewState({ type: VIBE_KANBAN_AGENT_VIEW_TYPE, active: true, state: { path: '', contextPath } });
+    if (leaf.view instanceof VibeKanbanAgentView) await leaf.view.showComposer(contextPath);
     await this.app.workspace.revealLeaf(leaf);
+  }
+
+  /**
+   * The vault's projects — immediate subfolders of the configured projects root,
+   * each with its hub note and card folder. Powers the New Session composer's
+   * project gate (every session must belong to a project).
+   */
+  listProjects(): ProjectRef[] {
+    const folders = this.app.vault.getAllLoadedFiles().filter((file): file is TFolder => file instanceof TFolder).map((folder) => folder.path);
+    const files = this.app.vault.getMarkdownFiles().map((file) => file.path);
+    return discoverProjects({ folders, files, root: this.settings.projectsRoot, cardSubfolder: 'Kanban cards' });
+  }
+
+  /**
+   * Self-healing bridge. When the parser meets a Claude Code event type it does
+   * not know (the CLI drifted ahead of the parser), dispatch a `claude` session in
+   * the plugin's own git repo that teaches the bridge the new event + adds a test.
+   * Auto-approved because it is confined to the reversible plugin repo; deduped per
+   * event type; one heal at a time. Returns whether a heal was dispatched.
+   */
+  async selfHeal(eventType: string, rawEvent: Record<string, unknown>): Promise<boolean> {
+    if (!this.settings.selfHealEnabled || this.healedEventTypes.has(eventType)) return false;
+    this.healedEventTypes.add(eventType);
+    if (this.healBridge) {
+      new Notice(`Vibe Kanban: noted new event "${eventType}"; a self-heal is already running.`);
+      return false;
+    }
+    const repo = this.resolveBridgeRepo();
+    if (!repo) {
+      new Notice('Vibe Kanban self-heal: set a valid “Bridge repo path” in settings.');
+      return false;
+    }
+    const spawn = this.nodeSpawn();
+    if (!spawn) return false;
+
+    new Notice(`Vibe Kanban: Claude Code emitted an unknown event “${eventType}”. Dispatching a self-heal session…`);
+    const ambient = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {};
+    const bridge = new ClaudeBridge({
+      spawn,
+      cwd: repo,
+      sessionId: newSessionId(),
+      hasHistory: false,
+      env: subscriptionEnv(ambient),
+      autoApprove: true,
+      emit: (event) => {
+        if (event.type === 'error') console.error('Vibe Kanban self-heal:', event.message);
+        if (event.type === 'phase' && (event.phase === 'done' || event.phase === 'error')) {
+          this.healBridge = null;
+          new Notice(event.phase === 'done'
+            ? `Vibe Kanban self-heal finished for “${eventType}”. Review the diff in the plugin repo, then rebuild.`
+            : `Vibe Kanban self-heal failed for “${eventType}” — see the developer console.`);
+        }
+      }
+    });
+    this.healBridge = bridge;
+    bridge.sendPrompt(buildSelfHealPrompt(eventType, rawEvent), 'high');
+    return true;
+  }
+
+  private resolveBridgeRepo(): string | null {
+    const raw = this.settings.bridgeRepoPath.trim();
+    if (!raw) return null;
+    if (raw.startsWith('/')) return raw;
+    const adapter = this.app.vault.adapter as { getBasePath?: () => string };
+    const base = adapter.getBasePath?.();
+    return base ? `${base}/${raw}` : null;
+  }
+
+  private nodeSpawn(): SpawnLike | null {
+    const nodeRequire = (window as unknown as { require?: (module: string) => unknown }).require;
+    if (!nodeRequire) return null;
+    try {
+      return (nodeRequire('child_process') as { spawn: SpawnLike }).spawn;
+    } catch {
+      return null;
+    }
   }
 
   /**
@@ -484,9 +596,7 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     // Skip inline embeds so an embedded card doesn't grow a full header. We must
     // NOT require a `.markdown-reading-view` ancestor: post-processors run while
     // the section subtree is still DETACHED from the document, so `closest()` to
-    // a high ancestor returns null and the card would never render. Live Preview
-    // renders frontmatter as an editor widget (not through this processor), so it
-    // stays the native, editable Properties list regardless.
+    // a high ancestor returns null and the card would never render.
     if (el.closest('.markdown-embed')) return;
     const file = this.app.vault.getAbstractFileByPath(sourcePath);
     if (!(file instanceof TFile)) return;
@@ -497,7 +607,27 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     // Flagging the frontmatter block lets CSS hide the native property list while
     // keeping our card; the "Properties" toggle flips `ovk-show-properties`.
     el.addClass('ovk-issue-frontmatter');
+    const card = this.buildIssueCard(file, frontmatter, sourcePath, (button) => {
+      const shown = el.classList.toggle('ovk-show-properties');
+      button.setAttr('aria-pressed', shown ? 'true' : 'false');
+      button.toggleClass('is-active', shown);
+    });
+    el.prepend(card);
+  }
 
+  /**
+   * Build the rendered "pretty" card element for an issue note. Shared by the
+   * Reading-view post-processor and the Live Preview editor widget so the two
+   * modes can never drift. `onToggleProps` wires the "Properties" button to
+   * whichever container reveals the native property list in that mode (the
+   * frontmatter block in Reading view, the editor in Live Preview).
+   */
+  buildIssueCard(
+    file: TFile,
+    frontmatter: Record<string, unknown> | undefined,
+    sourcePath: string,
+    onToggleProps: (button: HTMLElement) => void
+  ): HTMLElement {
     const card = document.createElement('section');
     card.addClass('ovk-card-render');
     card.setAttr('aria-label', 'Vibe Kanban card');
@@ -513,11 +643,7 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     const propsButton = actions.createEl('button', { cls: 'ovk-render-chip-button', attr: { type: 'button', 'aria-pressed': 'false' } });
     setIcon(propsButton.createSpan({ cls: 'ovk-render-chip-icon' }), 'list');
     propsButton.createSpan({ text: 'Properties' });
-    propsButton.onclick = () => {
-      const shown = el.classList.toggle('ovk-show-properties');
-      propsButton.setAttr('aria-pressed', shown ? 'true' : 'false');
-      propsButton.toggleClass('is-active', shown);
-    };
+    propsButton.onclick = () => onToggleProps(propsButton);
     const sourceButton = actions.createEl('button', { cls: 'ovk-render-chip-button', attr: { type: 'button' } });
     setIcon(sourceButton.createSpan({ cls: 'ovk-render-chip-icon' }), 'code');
     sourceButton.createSpan({ text: 'View source' });
@@ -577,7 +703,26 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
       footer.setText(parts.join('  ·  '));
     }
 
-    el.prepend(card);
+    return card;
+  }
+
+  isIssueFrontmatter(frontmatter: Record<string, unknown> | undefined): boolean {
+    return asString(frontmatter?.[ISSUE_PROPERTIES.marker]).toLowerCase() === ISSUE_MARKER;
+  }
+
+  /**
+   * Rebuild the Live Preview card when a note's frontmatter changes from outside
+   * the editor's own edit cycle (a board drag, an agent write). CodeMirror won't
+   * re-run its ViewPlugin for that, so nudge each open editor of the file.
+   */
+  private refreshIssueEditors(file: TFile): void {
+    for (const leaf of this.app.workspace.getLeavesOfType('markdown')) {
+      const view = leaf.view;
+      if (view instanceof MarkdownView && view.file?.path === file.path) {
+        const cm = (view.editor as unknown as { cm?: EditorView }).cm;
+        cm?.dispatch({ effects: refreshCardEffect.of() });
+      }
+    }
   }
 
   /**

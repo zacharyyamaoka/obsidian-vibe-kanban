@@ -1,6 +1,35 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { ClaudeBridge, claudeCommand, subscriptionEnv } = require('../.test-dist/agent-bridge.cjs');
+const { ClaudeBridge, claudeCommand, subscriptionEnv, buildSelfHealPrompt } = require('../.test-dist/agent-bridge.cjs');
+
+test('the self-heal prompt names the event, the bridge file, and the fix steps', () => {
+  const prompt = buildSelfHealPrompt('turn_summary', { type: 'turn_summary', text: 'hi' });
+  assert.match(prompt, /"turn_summary"/);
+  assert.match(prompt, /src\/agent-bridge\.ts/);
+  assert.match(prompt, /KNOWN_EVENT_TYPES/);
+  assert.match(prompt, /tests\/agent-bridge\.test\.cjs/);
+  assert.match(prompt, /npm run verify/);
+  assert.match(prompt, /"type": "turn_summary"/); // embeds the sample event
+});
+
+test('autoApprove allows a tool without surfacing a pending approval', async () => {
+  const events = [];
+  // fake spawn that stays alive so approve() can write back
+  const listeners = { data: [], close: [], error: [] };
+  const child = { pid: 1, _written: [], stdin: { write: (d) => child._written.push(d), end() {} },
+    stdout: { on: (e, cb) => e === 'data' && listeners.data.push(cb) }, stderr: { on() {} },
+    on: (e, cb) => (listeners[e] || (listeners[e] = [])).push(cb), kill() {} };
+  const spawn = () => { queueMicrotask(() => { for (const cb of listeners.data)
+    cb(JSON.stringify({ type: 'control_request', request_id: 'r9', request: { subtype: 'can_use_tool', tool_name: 'Edit', input: { file_path: 'a.ts' } } }) + '\n'); }); return child; };
+  const bridge = new ClaudeBridge({ spawn, cwd: '/repo', sessionId: '4b3f1a2c-9d8e-4f7a-8b6c-1a2b3c4d5e6f', hasHistory: true, autoApprove: true, emit: (e) => events.push(e) });
+  bridge.sendPrompt('go', 'high');
+  await new Promise((r) => setTimeout(r, 20));
+  // no human-facing pending approval entry
+  assert.ok(!events.some((e) => e.type === 'entry' && e.entry.kind === 'approval' && e.entry.status === 'pending'));
+  // but an allow control_response was written to the CLI
+  const written = child._written.map((w) => JSON.parse(w)).find((w) => w.type === 'control_response');
+  assert.equal(written.response.response.behavior, 'allow');
+});
 
 test('subscriptionEnv strips metered/cloud keys but keeps PATH and OAuth', () => {
   const cleaned = subscriptionEnv({ PATH: '/usr/bin', ANTHROPIC_API_KEY: 'sk-x', OPENAI_API_KEY: 'sk-y', CLAUDE_CODE_OAUTH_TOKEN: 'tok', HOME: '/home/bam' });

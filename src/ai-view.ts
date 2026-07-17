@@ -93,11 +93,15 @@ export class VibeKanbanAiView extends ItemView {
   private renderEmpty(root: HTMLElement): void {
     const empty = root.createDiv({ cls: 'ovk-ai-empty' });
     setIcon(empty.createDiv({ cls: 'ovk-ai-empty-icon' }), 'bot');
-    empty.createDiv({ cls: 'ovk-ai-empty-title', text: 'No card open' });
+    empty.createDiv({ cls: 'ovk-ai-empty-title', text: 'No session yet' });
     empty.createDiv({
       cls: 'ovk-ai-empty-body',
-      text: 'Open a Vibe Kanban card and press its AI button, or run “Open AI session for the active issue”, to start a session here.'
+      text: 'Every AI session belongs to a project and gets a Kanban card. Start one from the composer, or open a card and press its AI button.'
     });
+    const start = empty.createEl('button', { cls: 'ovk-ai-button ovk-ai-button-primary', attr: { type: 'button' } });
+    setIcon(start.createSpan({ cls: 'ovk-ai-button-icon' }), 'plus');
+    start.createSpan({ text: 'Start a new session' });
+    start.onclick = () => void this.plugin.openAgentConsole();
   }
 
   private renderHeader(parent: HTMLElement, issue: IssueData): void {

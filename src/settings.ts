@@ -4,6 +4,7 @@ import type { AgentKind, Effort, ObsidianVibeKanbanSettings } from './types';
 
 export const DEFAULT_SETTINGS: ObsidianVibeKanbanSettings = {
   issueFolder: 'Projects/Obsidian Vibe Kanban/Issues',
+  projectsRoot: 'Projects',
   idPrefix: 'OVK',
   nextIssueNumber: 1,
   defaultWorkspace: '',
@@ -13,6 +14,8 @@ export const DEFAULT_SETTINGS: ObsidianVibeKanbanSettings = {
   openNewCardInNewWindow: false,
   renderedCardView: true,
   terminalCommand: '',
+  selfHealEnabled: true,
+  bridgeRepoPath: 'Projects/Obsidian Vibe Kanban/plugin',
   knownWorkspaces: []
 };
 
@@ -34,6 +37,14 @@ export class ObsidianVibeKanbanSettingTab extends PluginSettingTab {
       .setDesc('Where new issue notes are created. Existing notes can be linked as issues from the board.')
       .addText((text) => text.setValue(this.plugin.settings.issueFolder).onChange(async (value) => {
         this.plugin.settings.issueFolder = value.trim() || DEFAULT_SETTINGS.issueFolder;
+        await this.plugin.saveSettings();
+      }));
+
+    new Setting(containerEl)
+      .setName('Projects root')
+      .setDesc('Every AI session must belong to a project — an immediate subfolder of this folder. A new session inside a project note auto-assigns it; otherwise you pick one, and the card is written to that project’s “Kanban cards” folder.')
+      .addText((text) => text.setPlaceholder('Projects').setValue(this.plugin.settings.projectsRoot).onChange(async (value) => {
+        this.plugin.settings.projectsRoot = value.trim().replace(/^\/+|\/+$/g, '') || DEFAULT_SETTINGS.projectsRoot;
         await this.plugin.saveSettings();
       }));
 
@@ -101,6 +112,22 @@ export class ObsidianVibeKanbanSettingTab extends PluginSettingTab {
       .setDesc('How to open the agent session when you Resume/Start a card. Leave blank for the platform default (Linux: gnome-terminal). Use {cmd} for the command and {cwd} for the workspace, e.g. konsole --workdir {cwd} -e bash -lc "{cmd}". If launching fails, the exact resume command is copied to the clipboard instead.')
       .addText((text) => text.setPlaceholder('gnome-terminal (auto)').setValue(this.plugin.settings.terminalCommand).onChange(async (value) => {
         this.plugin.settings.terminalCommand = value.trim();
+        await this.plugin.saveSettings();
+      }));
+
+    new Setting(containerEl)
+      .setName('Self-heal on protocol drift')
+      .setDesc('When the agent bridge sees a Claude Code event type it does not understand yet (the CLI updated ahead of the parser), automatically dispatch a Claude session in the plugin repo to teach the bridge the new event and add a test. Runs autonomously in the plugin repo only (git-reversible); review the diff after.')
+      .addToggle((toggle) => toggle.setValue(this.plugin.settings.selfHealEnabled).onChange(async (value) => {
+        this.plugin.settings.selfHealEnabled = value;
+        await this.plugin.saveSettings();
+      }));
+
+    new Setting(containerEl)
+      .setName('Bridge repo path')
+      .setDesc('Vault-relative (or absolute) path to the plugin source the self-heal session edits. Must contain package.json.')
+      .addText((text) => text.setPlaceholder('Projects/Obsidian Vibe Kanban/plugin').setValue(this.plugin.settings.bridgeRepoPath).onChange(async (value) => {
+        this.plugin.settings.bridgeRepoPath = value.trim() || DEFAULT_SETTINGS.bridgeRepoPath;
         await this.plugin.saveSettings();
       }));
 

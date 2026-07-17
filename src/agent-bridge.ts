@@ -77,6 +77,37 @@ export function subscriptionEnv(base: Record<string, string | undefined>): Recor
   return env;
 }
 
+/**
+ * The prompt for a self-heal session: when the drawer flags an event type this
+ * parser doesn't know, we dispatch this to a `claude` running in the plugin's own
+ * repo so it can teach the bridge the new event — a bridge that repairs itself.
+ */
+export function buildSelfHealPrompt(eventType: string, rawEvent: Record<string, unknown>): string {
+  let sample: string;
+  try {
+    sample = JSON.stringify(rawEvent, null, 2).slice(0, 1500);
+  } catch {
+    sample = String(eventType);
+  }
+  return [
+    `The Vibe Kanban agent bridge parses Claude Code's stream-json protocol in \`src/agent-bridge.ts\`.`,
+    `A live event of type "${eventType}" arrived that the bridge does not handle — it is missing from \`KNOWN_EVENT_TYPES\` and no branch in \`handle()\` normalizes it, so it only shows in the raw drawer. The CLI has drifted ahead of the parser.`,
+    '',
+    'Sample event:',
+    '```json',
+    sample,
+    '```',
+    '',
+    'Please make a minimal, correct update:',
+    `1. Add "${eventType}" to \`KNOWN_EVENT_TYPES\`.`,
+    '2. Normalize it into an appropriate `TimelineEntry` (assistant / reasoning / tool / usage / system), following the existing patterns in `handle()` / `handleStreamEvent()`.',
+    '3. Add a unit test in `tests/agent-bridge.test.cjs` that drives a canned event of this type through `ClaudeBridge` and asserts the normalized entry.',
+    '4. Run `npm run verify` and make sure it passes.',
+    '',
+    'Keep the diff tight and focused on this one event type. This keeps the Obsidian UI in sync with the updated Claude Code CLI.'
+  ].join('\n');
+}
+
 /** The exact flag set the like_keras console proved against the real CLI. */
 export function claudeCommand(sessionId: string, hasHistory: boolean, effort: string): string[] {
   const command = [
@@ -119,6 +150,10 @@ export class ClaudeBridge {
       hasHistory: boolean;
       emit: Emit;
       env?: Record<string, string | undefined>;
+      // When set, tool requests are allowed without a human click. Used ONLY by
+      // the confined self-heal session (running in the plugin's own git repo), so
+      // it can autonomously patch the bridge. Never set for a user card session.
+      autoApprove?: boolean;
     }
   ) {
     this.sessionId = opts.sessionId;
@@ -309,6 +344,11 @@ export class ClaudeBridge {
     const tool = String(request.tool_name ?? 'tool');
     const input = (request.input as Record<string, unknown>) ?? {};
     this.approvals.set(rawId, { requestId: rawId, input, tool });
+    if (this.opts.autoApprove) {
+      this.emitEntry('merge', { id: `approval:${rawId}`, kind: 'tool', title: `${tool} (auto-approved)`, content: pretty(input), status: 'running' });
+      this.approve(rawId, 'accept');
+      return;
+    }
     this.emitEntry('merge', {
       id: `approval:${rawId}`,
       kind: 'approval',

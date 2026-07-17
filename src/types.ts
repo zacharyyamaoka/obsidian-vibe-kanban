@@ -121,6 +121,7 @@ export interface NewBoardInput {
 
 export interface ObsidianVibeKanbanSettings {
   issueFolder: string;
+  projectsRoot: string;
   idPrefix: string;
   nextIssueNumber: number;
   defaultWorkspace: string;
@@ -130,5 +131,7 @@ export interface ObsidianVibeKanbanSettings {
   openNewCardInNewWindow: boolean;
   renderedCardView: boolean;
   terminalCommand: string;
+  selfHealEnabled: boolean;
+  bridgeRepoPath: string;
   knownWorkspaces: string[];
 }
