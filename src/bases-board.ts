@@ -1,0 +1,376 @@
+import {
+  BasesEntry,
+  type BasesPropertyId,
+  BasesView,
+  Keymap,
+  Notice,
+  type QueryController,
+  TFile,
+  setIcon
+} from 'obsidian';
+import { stripWikiSyntax } from './core';
+import type ObsidianVibeKanbanPlugin from './main';
+import {
+  ISSUE_MARKER,
+  ISSUE_PROPERTIES,
+  STATUS_DEFINITIONS,
+  type IssueData
+} from './types';
+
+export const VIBE_KANBAN_BASE_VIEW_TYPE = 'obsidian-vibe-kanban';
+
+type BoardEntry = {
+  entry: BasesEntry;
+  issue: IssueData;
+};
+
+type Column = {
+  value: string;
+  label: string;
+  color: string;
+};
+
+function makeButton(parent: HTMLElement, text: string, cls: string, onClick: () => void): HTMLButtonElement {
+  const button = parent.createEl('button', { text, cls });
+  button.type = 'button';
+  button.onclick = onClick;
+  return button;
+}
+
+function notePropertyName(property: BasesPropertyId | null): string | null {
+  return property?.startsWith('note.') ? property.slice('note.'.length) : null;
+}
+
+function entryValue(entry: BasesEntry, property: BasesPropertyId): string {
+  return entry.getValue(property)?.toString().trim() ?? '';
+}
+
+function humanize(value: string): string {
+  return value
+    .replaceAll('-', ' ')
+    .replace(/\b\w/g, (letter) => letter.toUpperCase()) || 'Unassigned';
+}
+
+function statusColor(value: string): string {
+  return STATUS_DEFINITIONS.find((status) => status.id === value as IssueData['status'])?.color ?? 'var(--interactive-accent)';
+}
+
+function statusColumns(statusProperty: BasesPropertyId, entries: BoardEntry[]): Column[] {
+  const known: string[] = statusProperty === `note.${ISSUE_PROPERTIES.status}`
+    ? STATUS_DEFINITIONS.map((status) => status.id)
+    : [];
+  const present = entries.map(({ entry }) => entryValue(entry, statusProperty) || '');
+  const values = [...known, ...present.filter((value, index) => !known.includes(value) && present.indexOf(value) === index)];
+  return values.map((value) => ({ value, label: humanize(value), color: statusColor(value) }));
+}
+
+function fileLink(plugin: ObsidianVibeKanbanPlugin, file: TFile): string {
+  const linktext = plugin.app.metadataCache.fileToLinktext(file, '', true);
+  return `[[${linktext}]]`;
+}
+
+/**
+ * A visual layout for an Obsidian Base. The Base remains authoritative for the
+ * result set, filters, formulas, sorting, and limits; this class only renders
+ * those entries as a Kanban board and writes ordinary frontmatter on drag/drop.
+ */
+export class VibeKanbanBasesView extends BasesView {
+  readonly type = VIBE_KANBAN_BASE_VIEW_TYPE;
+
+  private readonly root: HTMLElement;
+  private dragged: BoardEntry | null = null;
+  private renderVersion = 0;
+  private resizeObserver: ResizeObserver | null = null;
+
+  constructor(
+    controller: QueryController,
+    parentEl: HTMLElement,
+    private readonly plugin: ObsidianVibeKanbanPlugin
+  ) {
+    super(controller);
+    this.root = parentEl.createDiv({ cls: 'ovk-bases-root' });
+  }
+
+  onDataUpdated(): void {
+    this.configureWideEmbed();
+    void this.render();
+  }
+
+  onunload(): void {
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this.root.empty();
+  }
+
+  private configureWideEmbed(): void {
+    const viewContent = this.root.closest('.view-content') as HTMLElement | null;
+    if (!viewContent) return;
+    const setStyle = (element: HTMLElement, property: string, value: string): void => {
+      if (element.style.getPropertyValue(property) !== value) element.style.setProperty(property, value);
+    };
+    const apply = () => {
+      const baseView = this.root.parentElement as HTMLElement | null;
+      const embed = this.root.closest('.internal-embed') as HTMLElement | null;
+      const parentWidth = embed?.clientWidth ?? baseView?.clientWidth ?? this.root.clientWidth;
+      const availableWidth = viewContent.clientWidth;
+      if (!parentWidth || !availableWidth) return;
+      const width = Math.max(parentWidth, Math.min(1540, availableWidth - 36));
+      const offset = Math.max(0, (width - parentWidth) / 2);
+      if (embed && baseView) {
+        setStyle(embed, 'width', `${width}px`);
+        setStyle(embed, 'max-width', 'none');
+        setStyle(embed, 'margin-left', `-${offset}px`);
+        setStyle(embed, 'overflow', 'visible');
+        setStyle(baseView, 'width', '100%');
+        setStyle(baseView, 'max-width', 'none');
+        setStyle(baseView, 'overflow', 'visible');
+        setStyle(this.root, 'width', '100%');
+        setStyle(this.root, 'max-width', 'none');
+        setStyle(this.root, 'margin-left', '0px');
+        return;
+      }
+      setStyle(this.root, 'width', `${width}px`);
+      setStyle(this.root, 'max-width', 'none');
+      setStyle(this.root, 'margin-left', `-${offset}px`);
+    };
+    apply();
+    if (this.resizeObserver) return;
+    this.resizeObserver = new ResizeObserver(apply);
+    this.resizeObserver.observe(viewContent);
+  }
+
+  private async render(): Promise<void> {
+    const version = ++this.renderVersion;
+    const entries = [...this.data.data];
+    const boardEntries = await Promise.all(entries.map(async (entry) => ({
+      entry,
+      issue: await this.plugin.store.toIssue(entry.file)
+    })));
+    if (version !== this.renderVersion || !this.root.isConnected) return;
+
+    const statusProperty = this.config.getAsPropertyId('statusProperty')
+      ?? (`note.${ISSUE_PROPERTIES.status}` as BasesPropertyId);
+    const orderProperty = this.config.getAsPropertyId('orderProperty')
+      ?? (`note.${ISSUE_PROPERTIES.order}` as BasesPropertyId);
+    const columns = statusColumns(statusProperty, boardEntries);
+    this.root.empty();
+
+    const board = this.root.createDiv({ cls: 'ovk-board ovk-bases-board' });
+    board.style.setProperty('--ovk-column-count', String(Math.max(columns.length, 1)));
+    board.style.setProperty('--ovk-min-board-width', `${Math.max(columns.length, 1) * 205}px`);
+    this.renderHeader(board, boardEntries, statusProperty, orderProperty, columns);
+    const body = board.createDiv({ cls: 'ovk-body' });
+    const canvas = body.createDiv({ cls: 'ovk-canvas' });
+
+    if (!columns.length) {
+      canvas.createDiv({
+        cls: 'ovk-base-config-hint',
+        text: 'Choose a note property under View options → Status property to create board columns.'
+      });
+      return;
+    }
+
+    const lanes = canvas.createDiv({ cls: 'ovk-lanes ovk-bases-lanes' });
+    for (const column of columns) {
+      this.renderColumn(lanes, column, boardEntries, statusProperty, orderProperty);
+    }
+  }
+
+  private renderHeader(
+    parent: HTMLElement,
+    entries: BoardEntry[],
+    statusProperty: BasesPropertyId,
+    orderProperty: BasesPropertyId,
+    columns: Column[]
+  ): void {
+    const header = parent.createDiv({ cls: 'ovk-board-header ovk-bases-header' });
+    const identity = header.createDiv({ cls: 'ovk-identity' });
+    const logo = identity.createSpan({ cls: 'ovk-logo' });
+    setIcon(logo, 'columns-3');
+    const heading = identity.createDiv({ cls: 'ovk-heading' });
+    heading.createEl('h2', { text: this.config.name || 'Vibe Kanban' });
+    heading.createDiv({
+      cls: 'ovk-scope',
+      text: `${entries.length} ${entries.length === 1 ? 'note' : 'notes'} · filters and sort come from this Base`
+    });
+
+    const controls = header.createDiv({ cls: 'ovk-controls' });
+    const isWriteable = Boolean(notePropertyName(statusProperty));
+    const defaultColumn = columns.find((column) => column.value === 'todo') ?? columns[0];
+    const newButton = makeButton(controls, 'New issue', 'ovk-button ovk-button-primary', () => {
+      if (!defaultColumn) return;
+      void this.createIssue(defaultColumn.value, entries, statusProperty, orderProperty);
+    });
+    newButton.disabled = !isWriteable || !defaultColumn;
+    if (!isWriteable) newButton.title = 'Choose a frontmatter property for board columns before creating cards.';
+  }
+
+  private renderColumn(
+    parent: HTMLElement,
+    column: Column,
+    entries: BoardEntry[],
+    statusProperty: BasesPropertyId,
+    orderProperty: BasesPropertyId
+  ): void {
+    const cardsForColumn = entries.filter(({ entry }) => entryValue(entry, statusProperty) === column.value);
+    const columnEl = parent.createDiv({ cls: 'ovk-column', attr: { 'data-status': column.value } });
+    const header = columnEl.createDiv({ cls: 'ovk-column-header' });
+    const heading = header.createDiv({ cls: 'ovk-column-heading' });
+    heading.createSpan({ cls: 'ovk-status-dot', attr: { style: `--ovk-status-color: ${column.color}` } });
+    heading.createSpan({ text: column.label });
+    const actions = header.createDiv({ cls: 'ovk-column-actions' });
+    actions.createSpan({ cls: 'ovk-count', text: String(cardsForColumn.length) });
+    const addButton = actions.createEl('button', {
+      cls: 'ovk-column-add',
+      attr: { 'aria-label': `Add issue to ${column.label}`, title: `Add issue to ${column.label}` }
+    });
+    addButton.type = 'button';
+    setIcon(addButton, 'plus');
+    addButton.onclick = () => void this.createIssue(column.value, entries, statusProperty, orderProperty);
+    addButton.disabled = !notePropertyName(statusProperty);
+
+    const cards = columnEl.createDiv({ cls: 'ovk-cards' });
+    cards.ondragover = (event) => event.preventDefault();
+    cards.ondrop = (event) => {
+      event.preventDefault();
+      if (this.dragged) void this.moveIssue(this.dragged, column.value, entries, statusProperty, orderProperty);
+    };
+    if (!cardsForColumn.length) cards.createDiv({ cls: 'ovk-empty-column', text: 'Drop a note here' });
+    for (const boardEntry of cardsForColumn) this.renderCard(cards, boardEntry);
+  }
+
+  private renderCard(parent: HTMLElement, boardEntry: BoardEntry): void {
+    const { entry, issue } = boardEntry;
+    const card = parent.createDiv({ cls: `ovk-card ovk-priority-${issue.priority}` });
+    card.draggable = true;
+    card.tabIndex = 0;
+    card.setAttr('aria-label', `${issue.id}: ${issue.basename}`);
+    card.ondragstart = (event) => {
+      this.dragged = boardEntry;
+      event.dataTransfer?.setData('text/plain', entry.file.path);
+      if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move';
+      card.addClass('is-dragging');
+    };
+    card.ondragend = () => {
+      this.dragged = null;
+      card.removeClass('is-dragging');
+    };
+    card.onclick = (event) => {
+      if (this.dragged) return;
+      void this.plugin.app.workspace.openLinkText(entry.file.path, '', Keymap.isModEvent(event));
+    };
+    card.onkeydown = (event) => {
+      if (event.key !== 'Enter') return;
+      event.preventDefault();
+      void this.plugin.app.workspace.openLinkText(entry.file.path, '', false);
+    };
+
+    const top = card.createDiv({ cls: 'ovk-card-top' });
+    const marker = top.createSpan({ cls: `ovk-priority-marker is-${issue.priority}` });
+    marker.setAttr('aria-label', issue.priority === 'none' ? 'No priority' : `${issue.priority} priority`);
+    top.createSpan({ cls: 'ovk-issue-id', text: issue.id });
+    card.createDiv({ cls: 'ovk-card-title', text: issue.basename });
+    if (issue.excerpt && issue.excerpt !== issue.basename) card.createDiv({ cls: 'ovk-card-excerpt', text: issue.excerpt });
+
+    const tags = [...issue.tags, ...issue.contexts.map(stripWikiSyntax).filter(Boolean)].slice(0, 3);
+    if (tags.length) {
+      const tagList = card.createDiv({ cls: 'ovk-card-tags' });
+      for (const tag of tags) tagList.createSpan({ cls: 'ovk-tag', text: tag });
+    }
+    const footer = card.createDiv({ cls: 'ovk-card-footer' });
+    footer.createSpan({ text: issue.agent === 'claude-code' ? 'Claude Code' : issue.agent === 'codex' ? 'Codex' : 'Manual' });
+    footer.createSpan({ text: issue.effort });
+  }
+
+  private async moveIssue(
+    dragged: BoardEntry,
+    destination: string,
+    entries: BoardEntry[],
+    statusProperty: BasesPropertyId,
+    orderProperty: BasesPropertyId
+  ): Promise<void> {
+    const statusKey = notePropertyName(statusProperty);
+    if (!statusKey) {
+      new Notice('A Kanban column must be backed by a note frontmatter property.');
+      return;
+    }
+    const currentStatus = entryValue(dragged.entry, statusProperty);
+    const canReorder = this.canReorder(orderProperty);
+    if (currentStatus === destination && !canReorder) return;
+
+    await this.plugin.app.fileManager.processFrontMatter(dragged.entry.file, (frontmatter) => {
+      frontmatter[statusKey] = destination;
+      frontmatter[ISSUE_PROPERTIES.modified] = new Date().toISOString();
+    });
+
+    if (!canReorder) return;
+    const orderKey = notePropertyName(orderProperty);
+    if (!orderKey) return;
+    const ordered = [
+      ...entries.filter((item) => item.entry.file.path !== dragged.entry.file.path && entryValue(item.entry, statusProperty) === destination),
+      dragged
+    ];
+    for (let index = 0; index < ordered.length; index += 1) {
+      await this.plugin.app.fileManager.processFrontMatter(ordered[index].entry.file, (frontmatter) => {
+        frontmatter[orderKey] = (index + 1) * 1000;
+        frontmatter[ISSUE_PROPERTIES.modified] = new Date().toISOString();
+      });
+    }
+  }
+
+  private canReorder(orderProperty: BasesPropertyId): boolean {
+    return notePropertyName(orderProperty) !== null
+      && this.config.getSort().some((sort) => sort.property === orderProperty && sort.direction === 'ASC');
+  }
+
+  private async createIssue(
+    status: string,
+    entries: BoardEntry[],
+    statusProperty: BasesPropertyId,
+    orderProperty: BasesPropertyId
+  ): Promise<void> {
+    const statusKey = notePropertyName(statusProperty);
+    if (!statusKey) {
+      new Notice('Choose a frontmatter property for Status property before creating a card.');
+      return;
+    }
+    const id = await this.plugin.reserveIssueId();
+    const orderKey = notePropertyName(orderProperty);
+    const nextOrder = entries
+      .filter(({ entry }) => entryValue(entry, statusProperty) === status)
+      .reduce((highest, { entry }) => Math.max(highest, Number(entryValue(entry, orderProperty)) || 0), 0) + 1000;
+    const contexts = this.newCardContexts();
+    const contextKey = notePropertyName(this.config.getAsPropertyId('contextProperty')
+      ?? (`note.${ISSUE_PROPERTIES.contexts}` as BasesPropertyId));
+    const timestamp = new Date().toISOString();
+
+    await this.createFileForView(undefined, (frontmatter) => {
+      frontmatter[ISSUE_PROPERTIES.marker] = ISSUE_MARKER;
+      frontmatter[ISSUE_PROPERTIES.id] = id;
+      frontmatter[statusKey] = status;
+      frontmatter[ISSUE_PROPERTIES.priority] ??= 'none';
+      if (orderKey) frontmatter[orderKey] = nextOrder;
+      if (contextKey && contexts.length) frontmatter[contextKey] = contexts;
+      frontmatter[ISSUE_PROPERTIES.workspace] ??= this.plugin.settings.defaultWorkspace;
+      frontmatter[ISSUE_PROPERTIES.agent] ??= this.plugin.settings.defaultAgent;
+      frontmatter[ISSUE_PROPERTIES.model] ??= this.plugin.settings.defaultModel;
+      frontmatter[ISSUE_PROPERTIES.effort] ??= this.plugin.settings.defaultEffort;
+      frontmatter[ISSUE_PROPERTIES.created] ??= timestamp;
+      frontmatter[ISSUE_PROPERTIES.modified] = timestamp;
+    });
+  }
+
+  private newCardContexts(): string[] {
+    const configured = this.config.get('contextFile');
+    const configuredPath = typeof configured === 'string' ? configured.trim() : '';
+    const configuredFile = configuredPath ? this.plugin.app.vault.getAbstractFileByPath(configuredPath) : null;
+    if (configuredFile instanceof TFile) return [fileLink(this.plugin, configuredFile)];
+
+    const evaluated = this.config.getEvaluatedFormula(this, 'newCardContext').toString().trim();
+    if (!evaluated || evaluated === 'null') return [];
+    if (/^!?\[\[.+\]\]$/.test(evaluated)) return [evaluated.replace(/^!/, '')];
+    const file = this.plugin.app.vault.getAbstractFileByPath(evaluated);
+    if (file instanceof TFile) return [fileLink(this.plugin, file)];
+    return [`[[${stripWikiSyntax(evaluated).replace(/\.md$/i, '')}]]`];
+  }
+}

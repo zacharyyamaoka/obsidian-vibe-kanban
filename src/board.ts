@@ -184,9 +184,6 @@ export class BoardController extends MarkdownRenderChild {
 
     makeButton(controls, 'Link note', 'ovk-button ovk-button-secondary', () => this.linkExistingNote());
     makeButton(controls, 'New issue', 'ovk-button ovk-button-primary', () => this.newIssue());
-    if (this.embedded) makeIconButton(controls, 'expand', 'Open full Vibe Kanban board', 'ovk-icon-button', () => {
-      void this.plugin.openBoard(this.filter, this.sourcePath);
-    });
   }
 
   private renderColumns(parent: HTMLElement, visible: IssueData[], allIssues: IssueData[]): void {
@@ -235,10 +232,7 @@ export class BoardController extends MarkdownRenderChild {
       this.selectedPath = issue.path;
       void this.render();
     };
-    card.ondblclick = () => {
-      if (this.embedded) void this.plugin.openBoard(this.filter, this.sourcePath);
-      else void this.openIssue(issue);
-    };
+    card.ondblclick = () => void this.openIssue(issue);
     card.onkeydown = (event) => {
       if (event.key === 'Enter') {
         event.preventDefault();

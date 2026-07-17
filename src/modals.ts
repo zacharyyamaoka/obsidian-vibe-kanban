@@ -1,4 +1,4 @@
-import { App, FuzzySuggestModal, Modal, Notice, TFile, type FuzzyMatch } from 'obsidian';
+import { App, Modal, Notice, TFile } from 'obsidian';
 import { normalizeListInput } from './core';
 import type ObsidianVibeKanbanPlugin from './main';
 import type { AgentKind, Effort, IssuePriority, IssueStatus, NewIssueInput } from './types';
@@ -33,34 +33,50 @@ function labelledSelect(parent: HTMLElement, label: string, options: Array<[stri
   return select;
 }
 
-/** A native picker for turning any Markdown note into a card or relationship. */
-export class NotePickerModal extends FuzzySuggestModal<TFile> {
+/** A small, native searchable picker for turning any Markdown note into a card or relationship. */
+export class NotePickerModal extends Modal {
   constructor(
     app: App,
     private readonly files: TFile[],
     private readonly onChoose: (file: TFile) => void,
-    placeholder = 'Choose a Markdown note'
+    private readonly heading = 'Choose a Markdown note'
   ) {
     super(app);
-    this.setPlaceholder(placeholder);
   }
 
-  getItems(): TFile[] {
-    return this.files;
+  onOpen(): void {
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.addClass('ovk-note-picker');
+    this.setTitle(this.heading);
+    const search = contentEl.createEl('input', { type: 'search', attr: { placeholder: 'Search Markdown notes' } });
+    const results = contentEl.createDiv({ cls: 'ovk-note-picker-results' });
+    const render = () => {
+      const needle = search.value.trim().toLowerCase();
+      const matches = this.files.filter((file) => !needle || file.path.toLowerCase().includes(needle)).slice(0, 80);
+      results.empty();
+      if (!matches.length) {
+        results.createDiv({ cls: 'ovk-note-picker-empty', text: 'No matching Markdown notes.' });
+        return;
+      }
+      for (const file of matches) {
+        const button = results.createEl('button', { cls: 'ovk-note-picker-item' });
+        button.type = 'button';
+        button.createDiv({ text: file.basename, cls: 'ovk-picker-title' });
+        button.createEl('small', { text: file.path, cls: 'ovk-picker-path' });
+        button.onclick = () => {
+          this.onChoose(file);
+          this.close();
+        };
+      }
+    };
+    search.oninput = render;
+    render();
+    window.setTimeout(() => search.focus(), 0);
   }
 
-  getItemText(file: TFile): string {
-    return file.path;
-  }
-
-  renderSuggestion(item: FuzzyMatch<TFile>, el: HTMLElement): void {
-    const file = item.item;
-    el.createDiv({ text: file.basename, cls: 'ovk-picker-title' });
-    el.createEl('small', { text: file.path, cls: 'ovk-picker-path' });
-  }
-
-  onChooseItem(file: TFile): void {
-    this.onChoose(file);
+  onClose(): void {
+    this.contentEl.empty();
   }
 }
 
