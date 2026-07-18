@@ -8,7 +8,7 @@ import {
   TFile,
   setIcon
 } from 'obsidian';
-import { agentLabel, insertAgentContextIntoNote, stripWikiSyntax } from './core';
+import { agentLabel, setAgentContextProperty, stripWikiSyntax } from './core';
 import { folderFromInFolderFilter } from './board-template';
 import type ObsidianVibeKanbanPlugin from './main';
 import { hasRunningAgentSession } from './session-registry';
@@ -484,12 +484,12 @@ export class VibeKanbanBasesView extends BasesView {
       frontmatter[ISSUE_PROPERTIES.created] ??= timestamp;
       frontmatter[ISSUE_PROPERTIES.modified] = timestamp;
     });
-    // Inject the hidden agent-context pointer so a CLI agent told to "implement this"
-    // knows it is a Kanban card and follows the shared protocol note. Ensuring the
-    // note first keeps the pointer from dangling.
+    // Inject the hidden agent-context pointer (a frontmatter property) so a CLI agent
+    // told to "implement this" knows it is a Kanban card and follows the shared protocol
+    // note. Ensuring the note first keeps the pointer from dangling.
     if (this.plugin.settings.injectAgentContext) {
       await this.plugin.ensureAgentContextNote();
-      await this.plugin.app.vault.process(file, (data) => insertAgentContextIntoNote(data, this.plugin.settings.agentContextNote));
+      await this.plugin.app.vault.process(file, (data) => setAgentContextProperty(data, this.plugin.settings.agentContextNote));
     }
     // This is a modal-less "Untitled" quick-create, so land the cursor on the inline
     // title (selected) exactly like Ctrl+N — the user names the card without a second click.

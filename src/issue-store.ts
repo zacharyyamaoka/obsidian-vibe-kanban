@@ -1,5 +1,5 @@
 import { type CachedMetadata, App, TFile, normalizePath } from 'obsidian';
-import { asString, asStringList, firstNonEmptyLine, insertAgentContextIntoNote, isImageExtension, nextOrder, normalizeExtension, normalizePriority, normalizeStatus, selectPreviewCandidate, stripWikiSyntax, type PreviewCandidate } from './core';
+import { asString, asStringList, firstNonEmptyLine, setAgentContextProperty, isImageExtension, nextOrder, normalizeExtension, normalizePriority, normalizeStatus, selectPreviewCandidate, stripWikiSyntax, type PreviewCandidate } from './core';
 import { readAgentSessions } from './session-registry';
 import { ISSUE_MARKER, ISSUE_PROPERTIES, type AgentKind, type Effort, type IssueData, type IssuePreview, type IssuePriority, type IssueStatus, type NewIssueInput, type ObsidianVibeKanbanSettings } from './types';
 
@@ -177,7 +177,7 @@ export class IssueStore {
     });
     if (this.settings.injectAgentContext) {
       await this.ensureContextNote?.();
-      await this.app.vault.process(file, (data) => insertAgentContextIntoNote(data, this.settings.agentContextNote));
+      await this.app.vault.process(file, (data) => setAgentContextProperty(data, this.settings.agentContextNote));
     }
   }
 
@@ -252,7 +252,7 @@ export class IssueStore {
     ];
     const note = frontmatter.join('\n');
     return this.settings.injectAgentContext
-      ? insertAgentContextIntoNote(note, this.settings.agentContextNote)
+      ? setAgentContextProperty(note, this.settings.agentContextNote)
       : note;
   }
 }

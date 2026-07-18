@@ -17,6 +17,37 @@ const EFFORTS = ['low', 'medium', 'high', 'xhigh'] as const;
 /** The card's stored effort scale (distinct from the CLI reasoning scale above). */
 const EFFORT_SCALE: Effort[] = ['low', 'medium', 'high', 'max'];
 
+// — Run-config vocabulary for the composer's minimal word bar. Kept in sync with the
+//   card launcher's canonical copies in main.ts so both surfaces read identically. —
+const PROVIDER_LABELS: Record<AgentKind, string> = { 'claude-code': 'Claude', codex: 'Codex', manual: 'Manual' };
+const PROVIDER_OPTIONS: [AgentKind, string][] = [['claude-code', 'Claude Code'], ['codex', 'Codex'], ['manual', 'Manual']];
+const CHAT_MODEL_PRESETS: Record<AgentKind, string[]> = {
+  'claude-code': ['Opus 4.8', 'Sonnet 5', 'Haiku 4.5', 'Fable 5'],
+  codex: ['gpt-5.6-terra', 'gpt-5.6-sol', 'gpt-5.6-luna', 'gpt-5.5', 'gpt-5.4', 'gpt-5.4-mini', 'gpt-5.3-codex-spark'],
+  manual: []
+};
+const CHAT_EFFORT_SCALES: Record<AgentKind, Effort[]> = {
+  'claude-code': ['low', 'medium', 'high', 'xhigh', 'max'],
+  codex: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+  manual: ['low', 'medium', 'high', 'xhigh', 'max']
+};
+
+/** `high` → `High` for the effort word. */
+function effortDisplay(effort: string): string {
+  return effort ? effort.charAt(0).toUpperCase() + effort.slice(1) : 'High';
+}
+
+/** The concrete model a card's `default` resolves to, so the word reads as the real
+ *  model (e.g. "Opus 4.8") rather than the bare sentinel "default". */
+function resolvedModelLabel(agent: AgentKind, defaultModel: string): string {
+  if (agent === 'claude-code') {
+    const configured = (defaultModel ?? '').trim();
+    if (configured && configured.toLowerCase() !== 'default') return configured;
+    return CHAT_MODEL_PRESETS['claude-code'][0] ?? 'Opus 4.8';
+  }
+  return (CHAT_MODEL_PRESETS[agent] ?? []).find((preset) => preset && preset.toLowerCase() !== 'default') ?? 'default';
+}
+
 /**
  * A rendered timeline entry, keyed by the bridge's stable entry id so streamed
  * deltas and the later tool-result / completion merge into the same DOM. Optional
@@ -253,7 +284,9 @@ export class VibeKanbanAgentView extends ItemView {
       ? 'xhigh'
       : (EFFORTS.includes(activeEffort as (typeof EFFORTS)[number]) ? activeEffort : 'high');
 
-    this.renderHeader(root, this.issue);
+    // No top header (OVK-36): the card id/title/provider chrome that used to sit
+    // above the tabs is gone — the tabs now sit right against the pane top bar, and
+    // all run configuration lives in the composer's bottom bar (Cursor layout).
     this.renderSessionTabs(root, this.issue);
     this.timelineEl = root.createDiv({ cls: 'ovk-agent-timeline' });
     if (!active || !active.started) {
@@ -515,36 +548,68 @@ export class VibeKanbanAgentView extends ItemView {
     });
   }
 
-  private renderHeader(root: HTMLElement, issue: IssueData): void {
-    const header = root.createDiv({ cls: 'ovk-agent-header' });
-    const identity = header.createDiv({ cls: 'ovk-agent-identity' });
-    identity.createSpan({ cls: 'ovk-agent-eyebrow', text: issue.id });
-    identity.createEl('h3', { cls: 'ovk-agent-title', text: issue.basename });
+  /**
+   * The run-configuration bar (OVK-36): the same minimal clickable-word design
+   * language as the card's session launcher — `Claude · Opus 4.8 · High` — so the
+   * two surfaces read identically. It lives at the bottom of the composer, not in a
+   * top header, and each word opens a native menu that patches the active session.
+   */
+  private renderConfigWords(parent: HTMLElement): void {
+    const words = parent.createDiv({ cls: 'ovk-launch-words ovk-agent-words' });
     const active = this.activeSession();
-    const meta = header.createDiv({ cls: 'ovk-agent-meta' });
-    meta.createSpan({ cls: 'ovk-agent-provider', text: active?.agent === 'codex' ? 'Codex' : active?.agent === 'manual' ? 'Manual' : 'Claude Code' });
-    meta.createSpan({ cls: 'ovk-agent-nokeys', text: 'no API keys' });
+    const agent = (active?.agent ?? this.issue?.agent ?? 'claude-code') as AgentKind;
+    const model = active?.model ?? this.issue?.model ?? 'default';
+    const effort = (active?.effort ?? this.issue?.effort ?? 'high') as Effort;
+    const defaultModel = this.plugin.settings.defaultModel;
 
-    const controls = header.createDiv({ cls: 'ovk-agent-controls' });
-    const provider = controls.createEl('select', { cls: 'ovk-agent-provider-select', attr: { title: 'Agent provider' } });
-    for (const [value, label] of [['claude-code', 'Claude'], ['codex', 'Codex'], ['manual', 'Manual']] as const) {
-      provider.createEl('option', { value, text: label });
-    }
-    provider.value = active?.agent ?? issue.agent;
-    provider.onchange = () => void this.updateSessionConfig({ agent: provider.value as AgentKind });
-    const model = controls.createEl('input', { cls: 'ovk-agent-model', attr: { type: 'text', title: 'Model label', placeholder: 'model' } });
-    model.value = active?.model ?? issue.model;
-    model.onchange = () => void this.updateSessionConfig({ model: model.value.trim() || 'default' });
-    const effortLabel = controls.createEl('label', { cls: 'ovk-agent-effort' });
-    effortLabel.createSpan({ text: 'Effort' });
-    const select = effortLabel.createEl('select');
-    for (const level of ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']) select.createEl('option', { value: level, text: level });
-    select.value = this.effort;
-    select.onchange = () => {
-      this.effort = select.value;
-      void this.updateSessionConfig({ effort: select.value as Effort });
+    const provider = this.configWord(words, PROVIDER_LABELS[agent] ?? 'Manual', 'Agent — click to switch');
+    provider.onclick = (event) => {
+      const menu = new Menu();
+      for (const [value, label] of PROVIDER_OPTIONS) {
+        menu.addItem((item) => item.setTitle(label).setChecked(value === agent)
+          .onClick(() => void this.updateSessionConfig({ agent: value })));
+      }
+      menu.showAtMouseEvent(event);
     };
-    this.statusEl = controls.createSpan({ cls: 'ovk-agent-status', text: 'idle' });
+
+    if (agent === 'manual') return;
+
+    const isDefault = !model || model.trim().toLowerCase() === 'default';
+    const resolved = resolvedModelLabel(agent, defaultModel);
+    const modelWord = this.configWord(words, isDefault ? resolved : model, 'Model — click to switch');
+    modelWord.onclick = (event) => {
+      const menu = new Menu();
+      menu.addItem((item) => item.setTitle(`${resolved} · Default`).setChecked(isDefault)
+        .onClick(() => void this.updateSessionConfig({ model: 'default' })));
+      const presets = [...(CHAT_MODEL_PRESETS[agent] ?? [])];
+      if (!isDefault && !presets.includes(model)) presets.unshift(model);
+      for (const preset of presets) {
+        menu.addItem((item) => item.setTitle(preset).setChecked(!isDefault && preset === model)
+          .onClick(() => void this.updateSessionConfig({ model: preset })));
+      }
+      menu.showAtMouseEvent(event);
+    };
+
+    const scale = CHAT_EFFORT_SCALES[agent] ?? CHAT_EFFORT_SCALES['claude-code'];
+    const effortWord = this.configWord(words, effortDisplay(effort), 'Effort — click to switch');
+    effortWord.onclick = (event) => {
+      const menu = new Menu();
+      for (const level of scale) {
+        menu.addItem((item) => item.setTitle(effortDisplay(level)).setChecked(level === effort)
+          .onClick(() => {
+            this.effort = level === 'max' ? 'xhigh' : level;
+            void this.updateSessionConfig({ effort: level });
+          }));
+      }
+      menu.showAtMouseEvent(event);
+    };
+  }
+
+  /** One bare clickable word in the config bar, styled like the launcher's words. */
+  private configWord(parent: HTMLElement, text: string, title: string): HTMLButtonElement {
+    const word = parent.createEl('button', { cls: 'ovk-launch-word', attr: { type: 'button', title } });
+    word.createSpan({ cls: 'ovk-launch-word-text', text });
+    return word;
   }
 
   private renderComposer(root: HTMLElement, fresh = false): void {
@@ -585,9 +650,13 @@ export class VibeKanbanAgentView extends ItemView {
       (item) => this.attachContext(item.path)
     );
 
+    // The "configuration information down below" bar (OVK-36): run config as the
+    // launcher's minimal words on the left, run status + primary action on the right.
     const row = composer.createDiv({ cls: 'ovk-agent-composer-row' });
-    row.createSpan({ cls: 'ovk-agent-hint', text: fresh ? 'This card is the context · Enter to start' : 'Runs your installed claude · [[ or @ to add context' });
-    this.sendButton = row.createEl('button', { cls: 'ovk-agent-send', text: fresh ? 'Start agent' : 'Send' });
+    this.renderConfigWords(row);
+    const actions = row.createDiv({ cls: 'ovk-agent-composer-actions' });
+    this.statusEl = actions.createSpan({ cls: 'ovk-agent-status', text: 'idle' });
+    this.sendButton = actions.createEl('button', { cls: 'ovk-agent-send', text: fresh ? 'Start agent' : 'Send' });
     this.sendButton.type = 'button';
     this.sendButton.onclick = () => void this.onSend();
 

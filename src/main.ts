@@ -9,7 +9,7 @@ import { inlineBoardEmbed, inlineBoardInsertion, joinVaultPath, parentFolder, re
 import { discoverProjects, type ProjectRef } from './projects';
 import { hasRunningAgentSession, readAgentSessions, replaceAgentSession, shouldMoveIssueToReview, type AgentSessionPhase, type AgentSessionRecord } from './session-registry';
 import type { EditorView } from '@codemirror/view';
-import { agentLabel, asString, asStringList, buildIssuePrompt, defaultAgentContextBody, hasAgentContext, insertAgentContextIntoNote, isAiChatLink, priorityLabel, stripWikiSyntax } from './core';
+import { agentLabel, asString, asStringList, buildIssuePrompt, defaultAgentContextBody, setAgentContextProperty, isAiChatLink, priorityLabel, stripWikiSyntax } from './core';
 import { issueCardEditorExtension, refreshCardEffect } from './edit-card';
 import { IssueStore } from './issue-store';
 import { TranscriptStore } from './transcript-store';
@@ -629,9 +629,16 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     return null;
   }
 
-  /** The ongoing conversation belongs in Obsidian's left-side context pane. */
+  /**
+   * The ongoing conversation belongs in Obsidian's right-side context dock (Zach:
+   * "chat windows should only open on the right side bar"). Reuse the single
+   * existing agent leaf so switching cards rebinds one dock instead of spawning a
+   * new panel on each open.
+   */
   private agentLeaf(): WorkspaceLeaf | null {
-    return this.app.workspace.getLeftLeaf(false);
+    const existing = this.app.workspace.getLeavesOfType(VIBE_KANBAN_AGENT_VIEW_TYPE);
+    if (existing.length) return existing[0];
+    return this.app.workspace.getRightLeaf(false);
   }
 
   async openAgentChat(file: TFile, autoStart = false): Promise<void> {
@@ -976,26 +983,27 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
   }
 
   /**
-   * Backfill the hidden agent-context pointer into every existing issue card that
-   * lacks it — for cards created before this feature, or with injection off. Uses
-   * `vault.process` (atomic read-modify-write) and skips cards already carrying it.
+   * Backfill the hidden agent-context pointer into every existing issue card — adding
+   * the frontmatter property to cards that lack it, and **migrating** any legacy body
+   * `%%…%%` comment into the property. Uses `vault.process` (atomic read-modify-write);
+   * `setAgentContextProperty` is idempotent, so untouched cards are left byte-identical.
    */
   async backfillAgentContext(): Promise<void> {
     await this.ensureAgentContextNote();
     const issues = await this.store.all();
-    let added = 0;
+    let updated = 0;
     for (const issue of issues) {
       const file = this.app.vault.getAbstractFileByPath(issue.path);
       if (!(file instanceof TFile)) continue;
       let changed = false;
       await this.app.vault.process(file, (data) => {
-        if (hasAgentContext(data)) return data;
-        changed = true;
-        return insertAgentContextIntoNote(data, this.settings.agentContextNote);
+        const next = setAgentContextProperty(data, this.settings.agentContextNote);
+        changed = next !== data;
+        return next;
       });
-      if (changed) added += 1;
+      if (changed) updated += 1;
     }
-    new Notice(`Vibe Kanban: added agent context to ${added} card${added === 1 ? '' : 's'}.`);
+    new Notice(`Vibe Kanban: updated agent context on ${updated} card${updated === 1 ? '' : 's'}.`);
   }
 
   private openNewIssueModal(filter: BoardFilter, sourcePath = ''): void {

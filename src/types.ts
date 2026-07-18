@@ -19,6 +19,12 @@ export const ISSUE_PROPERTIES = {
   related: 'vibe-related',
   description: 'vibe-description',
   preview: 'vibe-preview',
+  /**
+   * Hidden pointer telling a CLI agent this note is a Kanban card and where the
+   * shared protocol note lives. Lives in the frontmatter (not the body) so editing
+   * the body can't delete it; its value is wrapped in `%%…%%`. See `core.ts`.
+   */
+  agentContext: 'vibe-agent-context',
   created: 'date created',
   modified: 'date modified'
 } as const;

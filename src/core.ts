@@ -4,6 +4,7 @@ import {
   type IssueData,
   type IssuePriority,
   type IssueStatus,
+  ISSUE_PROPERTIES,
   STATUS_DEFINITIONS
 } from './types';
 
@@ -269,18 +270,27 @@ export function issueAgentContract(): string {
   ].join('\n');
 }
 
-// ── Hidden agent-context pointer (injected on every card) ────────────────────
-// Zach's core workflow is to copy a card's path and tell a CLI agent (Claude Code
-// / Codex) "implement this". The agent reads the raw note off disk — so each card
-// carries a hidden `%%…%%` comment: invisible in Reading/Live Preview, but plain
-// text the agent sees. Rather than repeat the full instructions on every card, the
-// pointer names ONE editable protocol note (the "kanban context prompt" Zach asked
-// for), so he can change how agents work in a single place. The stable marker keeps
-// injection idempotent (safe on new cards and when backfilling existing ones).
+// ── Agent-context pointer (a hidden frontmatter property on every card) ───────
+// Zach's core workflow is to copy a card's path and tell a CLI agent (Claude Code /
+// Codex) "implement this". The agent reads the raw note off disk — so each card
+// carries a pointer telling it this is a Kanban card and where the shared protocol
+// note lives. It used to be a `%%…%%` comment at the TOP OF THE BODY, but editing the
+// body eventually deleted it (OVK-33: "if I continue to delete I eventually delete
+// even that code"). It now lives as a single **frontmatter property** whose value is
+// wrapped in `%%…%%`: frontmatter is separate from the body a human edits, so it
+// survives; the rendered card hides it (only whitelisted fields show as pills); and an
+// agent reading the raw file still sees it. Rather than repeat the full instructions on
+// every card, the pointer names ONE editable protocol note, so Zach can change how
+// agents work in a single place. The stable marker keeps injection idempotent (safe on
+// new cards, when backfilling, and when migrating a legacy body comment).
 
 /** Stable token used to detect an already-injected pointer and to identify the
  *  protocol note's own frontmatter (`vibe-kanban: agent-context`). */
 export const AGENT_CONTEXT_MARKER = 'vibe-kanban:agent-context';
+
+/** The frontmatter key that carries the hidden pointer. Named so a human who reveals
+ *  the card's raw properties can tell what it is; the value explains itself too. */
+export const AGENT_CONTEXT_PROPERTY = ISSUE_PROPERTIES.agentContext;
 
 /** The wikilink basename for a context-note path (drops folders and the extension). */
 export function agentContextLink(contextPath: string): string {
@@ -288,48 +298,31 @@ export function agentContextLink(contextPath: string): string {
 }
 
 /**
- * The hidden `%%…%%` pointer written near the top of every card body. It tells an
- * agent reading the file that this is a Kanban card and points it at the shared
- * protocol note by both a concrete vault path (for a filesystem CLI) and a
- * `[[wikilink]]` (for Obsidian), plus a one-line summary of the protocol so a
- * simple agent can act without a second read.
+ * The hidden pointer's value: a **single-line** `%%…%%` comment naming the marker, the
+ * protocol note by both a concrete vault path (for a filesystem CLI) and a `[[wikilink]]`
+ * (for Obsidian), plus a one-line summary so a simple agent can act without a second
+ * read. Single-line because it is stored as a scalar YAML property value.
  */
-export function hiddenAgentContext(contextPath: string): string {
+export function agentContextProperty(contextPath: string): string {
   const wikilink = agentContextLink(contextPath);
   return [
-    '%%',
-    `🤖 Vibe Kanban card — AI agent working protocol (${AGENT_CONTEXT_MARKER}).`,
-    'If you are an AI agent working on this card, first read the protocol note and follow it:',
-    `  ${contextPath}`,
-    `  [[${wikilink}]]`,
+    '%% 🤖 AI agent working this Vibe Kanban card: first read the working protocol and follow it —',
+    `${contextPath} [[${wikilink}]].`,
     'In short: set `vibe-status: in-progress`, do the work, append an "AI Response" summary to the',
-    'bottom of this card, then set `vibe-status: review`. Leave this comment in place.',
-    '%%'
-  ].join('\n');
+    `bottom of this card, then set \`vibe-status: review\`. (${AGENT_CONTEXT_MARKER}) %%`
+  ].join(' ');
 }
 
-/** True when a note already carries the hidden agent-context pointer. */
+/** The frontmatter line written into a card: `vibe-agent-context: "%%…%%"`. The value is
+ *  JSON-quoted, which is valid YAML (a double-quoted scalar with escaped inner quotes). */
+export function agentContextPropertyLine(contextPath: string): string {
+  return `${AGENT_CONTEXT_PROPERTY}: ${JSON.stringify(agentContextProperty(contextPath))}`;
+}
+
+/** True when a note already carries the agent-context pointer — in the new frontmatter
+ *  property or a legacy body comment (both contain the marker). */
 export function hasAgentContext(note: string): boolean {
   return note.includes(AGENT_CONTEXT_MARKER);
-}
-
-/**
- * Locate the injected agent-context `%%…%%` comment in a note, as `[from, to)`
- * character offsets (`to` is exclusive, just past the closing `%%`). Returns null
- * when the note carries no such pointer. Pure so Live Preview can collapse the
- * block: the pointer must stay in the file (a CLI agent reads it), yet the human
- * should never see it — Reading view hides `%%` comments natively, but Live Preview
- * only dims them, so the rendered card has to hide this one explicitly.
- */
-export function agentContextCommentRange(text: string): { from: number; to: number } | null {
-  const re = /%%[\s\S]*?%%/g;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(text)) !== null) {
-    if (match[0].includes(AGENT_CONTEXT_MARKER)) {
-      return { from: match.index, to: match.index + match[0].length };
-    }
-  }
-  return null;
 }
 
 /** Split a note into its leading YAML frontmatter (kept with its trailing newline)
@@ -341,17 +334,61 @@ export function splitFrontmatter(note: string): { frontmatter: string; body: str
 }
 
 /**
- * Idempotently inject the hidden agent-context pointer at the top of a note's body
- * (below any frontmatter). Returns the note unchanged when it already carries the
- * pointer, so it is safe on new cards and when backfilling existing ones.
+ * Locate a **legacy** agent-context `%%…%%` comment in a note's BODY, as `[from, to)`
+ * offsets into the whole note (`to` is exclusive, just past the closing `%%`). Returns
+ * null when absent. Restricted to the body so it never matches the new frontmatter
+ * property, whose value is itself wrapped in `%%…%%`. Pure so Live Preview can collapse
+ * a not-yet-migrated card's body comment (Reading view hides `%%` natively; Live Preview
+ * only dims it, so the rendered card has to hide this one explicitly).
  */
-export function insertAgentContextIntoNote(note: string, contextPath: string): string {
-  if (hasAgentContext(note)) return note;
-  const { frontmatter, body } = splitFrontmatter(note);
-  const block = hiddenAgentContext(contextPath);
+export function agentContextCommentRange(text: string): { from: number; to: number } | null {
+  const { frontmatter, body } = splitFrontmatter(text);
+  const offset = frontmatter.length;
+  const re = /%%[\s\S]*?%%/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(body)) !== null) {
+    if (match[0].includes(AGENT_CONTEXT_MARKER)) {
+      return { from: offset + match.index, to: offset + match.index + match[0].length };
+    }
+  }
+  return null;
+}
+
+/** Remove a legacy agent-context `%%…%%` comment from a note's body — the migration to
+ *  the frontmatter property. Trims the blank space the removal leaves at the body top.
+ *  Returns the note unchanged when there is no legacy body comment. */
+export function stripLegacyAgentContextComment(note: string): string {
+  const range = agentContextCommentRange(note);
+  if (!range) return note;
+  const { frontmatter } = splitFrontmatter(note);
+  const bodyStart = frontmatter.length;
+  const rebuilt = note.slice(bodyStart, range.from) + note.slice(range.to);
+  return `${frontmatter}${rebuilt.replace(/^\s+/, '')}`;
+}
+
+/**
+ * Idempotently ensure a card carries the agent-context pointer as a **frontmatter
+ * property**, migrating any legacy body `%%…%%` comment out of the body first. Safe on
+ * new cards and when backfilling existing ones; returns the note unchanged when it
+ * already has the property (and has no legacy body comment to clean up).
+ */
+export function setAgentContextProperty(note: string, contextPath: string): string {
+  const cleaned = stripLegacyAgentContextComment(note);
+  const { frontmatter, body } = splitFrontmatter(cleaned);
+  // After removing any legacy body comment, a surviving marker means the property is
+  // already present — nothing more to do.
+  if (frontmatter.includes(AGENT_CONTEXT_MARKER)) return cleaned;
+  const line = agentContextPropertyLine(contextPath);
+  const fenced = frontmatter.match(/^(﻿?---\r?\n)([\s\S]*?)(\r?\n---[ \t]*\r?\n?)$/);
+  if (fenced) {
+    // Insert the property as the last line before the closing `---`.
+    const [, open, yaml, close] = fenced;
+    return `${open}${yaml}\n${line}${close}${body}`;
+  }
+  // No (or malformed) frontmatter: prepend a fresh block carrying just the pointer.
   const trimmedBody = body.replace(/^\s+/, '');
-  const bodyOut = trimmedBody ? `${block}\n\n${trimmedBody}` : `${block}\n`;
-  return `${frontmatter}${bodyOut}`;
+  const block = `---\n${line}\n---\n`;
+  return trimmedBody ? `${block}\n${trimmedBody}` : block;
 }
 
 /**

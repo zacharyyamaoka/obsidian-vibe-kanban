@@ -2077,7 +2077,7 @@
   display: flex;
   align-items: stretch;
   min-height: 37px;
-  border-top: 1px solid var(--ovk-border);
+  /* OVK-36: no header above → tabs sit flush against the pane's top bar. */
   border-bottom: 1px solid var(--ovk-border);
   background: var(--background-secondary);
 }
@@ -2404,7 +2404,11 @@
   font-family: var(--font-interface);
   font-size: var(--font-ui-small);
 }
-.ovk-agent-composer-row { display: flex; align-items: center; gap: 10px; }
+/* Bottom run-config bar (OVK-36): launcher words on the left, status + send right. */
+.ovk-agent-composer-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.ovk-agent-words { flex: 1 1 auto; min-width: 0; }
+.ovk-agent-composer-actions { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+.ovk-agent-composer-actions .ovk-agent-status { margin-left: 0; }
 .ovk-agent-hint { color: var(--ovk-faint); font-size: calc(var(--font-ui-smaller) - 1px); }
 .ovk-agent-send {
   margin-left: auto;

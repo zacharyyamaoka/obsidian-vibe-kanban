@@ -154,7 +154,7 @@ export class ObsidianVibeKanbanSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('Inject agent context into cards')
-      .setDesc('Write a hidden pointer into every new card telling an AI agent it is working a Kanban card and to follow the shared protocol note. It is invisible in Reading/Live Preview but read off disk by a CLI agent, so copying a card’s path and saying “implement this” is enough. Use the command “Add agent context to all issue cards” to backfill existing cards.')
+      .setDesc('Write a hidden pointer into every new card telling an AI agent it is working a Kanban card and to follow the shared protocol note. It lives in the card’s frontmatter (as the `vibe-agent-context` property, wrapped in `%%…%%`), so editing the note body can’t delete it, yet a CLI agent still reads it off disk — copying a card’s path and saying “implement this” is enough. Use the command “Add agent context to all issue cards” to add it to (and migrate) existing cards.')
       .addToggle((toggle) => toggle.setValue(this.plugin.settings.injectAgentContext).onChange(async (value) => {
         this.plugin.settings.injectAgentContext = value;
         await this.plugin.saveSettings();

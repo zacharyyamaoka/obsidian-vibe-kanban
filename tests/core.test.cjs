@@ -63,17 +63,31 @@ test('buildIssuePrompt injects the new-branch instruction only when a branch is 
   assert.ok(withBranch.includes('Git branch: ovk-7-task'));
 });
 
-// ── Hidden agent-context pointer ─────────────────────────────────────────────
+// ── Agent-context pointer (hidden frontmatter property) ──────────────────────
 
-test('hiddenAgentContext is a %% comment naming the marker, path, and wikilink', () => {
-  const block = core.hiddenAgentContext('Projects/Obsidian Vibe Kanban/Kanban Agent Context.md');
-  assert.ok(block.startsWith('%%'));
-  assert.ok(block.trimEnd().endsWith('%%'));
-  assert.ok(block.includes(core.AGENT_CONTEXT_MARKER));
-  assert.ok(block.includes('Projects/Obsidian Vibe Kanban/Kanban Agent Context.md'));
-  assert.ok(block.includes('[[Kanban Agent Context]]'));
-  assert.ok(block.includes('vibe-status: in-progress'));
-  assert.ok(block.includes('vibe-status: review'));
+// How a pre-migration card carried the pointer: a %%…%% comment at the TOP OF THE BODY.
+const legacyBody = (path) =>
+  `%%\n🤖 AI agent working protocol (${core.AGENT_CONTEXT_MARKER}).\nRead ${path} [[${core.agentContextLink(path)}]]\n%%`;
+
+test('agentContextProperty is a single-line %% comment naming the marker, path, and wikilink', () => {
+  const value = core.agentContextProperty('Projects/Obsidian Vibe Kanban/Kanban Agent Context.md');
+  assert.ok(value.startsWith('%%'));
+  assert.ok(value.trimEnd().endsWith('%%'));
+  assert.ok(!value.includes('\n'), 'the property value must be a single YAML-scalar line');
+  assert.ok(value.includes(core.AGENT_CONTEXT_MARKER));
+  assert.ok(value.includes('Projects/Obsidian Vibe Kanban/Kanban Agent Context.md'));
+  assert.ok(value.includes('[[Kanban Agent Context]]'));
+  assert.ok(value.includes('vibe-status: in-progress'));
+  assert.ok(value.includes('vibe-status: review'));
+});
+
+test('agentContextPropertyLine is a valid `vibe-agent-context: "…"` frontmatter line', () => {
+  assert.equal(core.AGENT_CONTEXT_PROPERTY, 'vibe-agent-context');
+  const prefix = core.AGENT_CONTEXT_PROPERTY + ': ';
+  const line = core.agentContextPropertyLine('X.md');
+  assert.ok(line.startsWith(prefix));
+  // The value is JSON-quoted, which is valid double-quoted YAML — round-trips via JSON.parse.
+  assert.equal(JSON.parse(line.slice(prefix.length)), core.agentContextProperty('X.md'));
 });
 
 test('agentContextLink drops folders and the .md extension', () => {
@@ -83,30 +97,7 @@ test('agentContextLink drops folders and the .md extension', () => {
 
 test('hasAgentContext detects the marker in a note', () => {
   assert.equal(core.hasAgentContext('nothing here'), false);
-  assert.equal(core.hasAgentContext(core.hiddenAgentContext('X.md')), true);
-});
-
-test('agentContextCommentRange spans exactly the injected %%…%% pointer', () => {
-  const note = core.insertAgentContextIntoNote('---\nvibe-kanban: issue\n---\n\nReal body\n', 'X.md');
-  const range = core.agentContextCommentRange(note);
-  assert.ok(range, 'a note with the pointer should yield a range');
-  // The range starts at the opening %% and ends just past the closing %%.
-  assert.equal(note.slice(range.from, range.from + 2), '%%');
-  assert.equal(note.slice(range.to - 2, range.to), '%%');
-  assert.ok(note.slice(range.from, range.to).includes(core.AGENT_CONTEXT_MARKER));
-  // The human's real body sits outside the hidden range.
-  assert.ok(note.indexOf('Real body') >= range.to);
-});
-
-test('agentContextCommentRange ignores an unrelated %% comment and returns null when absent', () => {
-  assert.equal(core.agentContextCommentRange('no comments here'), null);
-  // A plain user comment without the marker is not the pointer.
-  assert.equal(core.agentContextCommentRange('%% just a note to self %%\n\nBody'), null);
-  // With both, it targets only the marked block.
-  const mixed = '%% my own note %%\n\n' + core.hiddenAgentContext('X.md') + '\n\nBody';
-  const range = core.agentContextCommentRange(mixed);
-  assert.ok(range && mixed.slice(range.from, range.to).includes(core.AGENT_CONTEXT_MARKER));
-  assert.ok(!mixed.slice(range.from, range.to).includes('my own note'));
+  assert.equal(core.hasAgentContext(core.agentContextProperty('X.md')), true);
 });
 
 test('splitFrontmatter separates a leading YAML block from the body', () => {
@@ -115,33 +106,86 @@ test('splitFrontmatter separates a leading YAML block from the body', () => {
   assert.deepEqual(core.splitFrontmatter('Just a body'), { frontmatter: '', body: 'Just a body' });
 });
 
-test('insertAgentContextIntoNote injects below frontmatter, keeps the body, and is idempotent', () => {
+test('setAgentContextProperty adds the property inside frontmatter, keeps the body, and is idempotent', () => {
   const ctx = 'Projects/Obsidian Vibe Kanban/Kanban Agent Context.md';
   const note = '---\nvibe-kanban: issue\nvibe-id: "OVK-7"\n---\n\nDescribe the outcome here.\n';
-  const once = core.insertAgentContextIntoNote(note, ctx);
-  // frontmatter preserved and still first
-  assert.ok(once.startsWith('---\nvibe-kanban: issue\nvibe-id: "OVK-7"\n---\n'));
-  // pointer sits above the original body
-  assert.ok(once.includes(core.AGENT_CONTEXT_MARKER));
-  assert.ok(once.indexOf('%%') < once.indexOf('Describe the outcome here.'));
+  const once = core.setAgentContextProperty(note, ctx);
+  const fm = core.splitFrontmatter(once);
+  // pointer lands in the frontmatter (before the closing ---), NOT the body
+  assert.ok(fm.frontmatter.includes(core.AGENT_CONTEXT_MARKER), 'pointer must live in the frontmatter');
+  assert.ok(fm.frontmatter.includes(core.AGENT_CONTEXT_PROPERTY + ':'));
+  assert.ok(!fm.body.includes(core.AGENT_CONTEXT_MARKER), 'pointer must not be in the body');
+  // original frontmatter keys and the human body are preserved
+  assert.ok(once.startsWith('---\nvibe-kanban: issue\nvibe-id: "OVK-7"\n'));
   assert.ok(once.includes('Describe the outcome here.'));
+  // no body comment left for the editor to hide
+  assert.equal(core.agentContextCommentRange(once), null);
   // running again changes nothing
-  assert.equal(core.insertAgentContextIntoNote(once, ctx), once);
+  assert.equal(core.setAgentContextProperty(once, ctx), once);
 });
 
-test('insertAgentContextIntoNote handles a note with no frontmatter or empty body', () => {
+test('setAgentContextProperty migrates a legacy body %%…%% comment into the property', () => {
   const ctx = 'X.md';
-  const noFm = core.insertAgentContextIntoNote('Bare body', ctx);
-  assert.ok(noFm.startsWith('%%'));
-  assert.ok(noFm.includes('Bare body'));
-  const empty = core.insertAgentContextIntoNote('---\nvibe-kanban: issue\n---\n', ctx);
-  assert.ok(empty.startsWith('---\nvibe-kanban: issue\n---\n'));
-  assert.ok(empty.includes(core.AGENT_CONTEXT_MARKER));
+  const note = '---\nvibe-kanban: issue\n---\n' + legacyBody(ctx) + '\n\nReal body\n';
+  assert.ok(core.agentContextCommentRange(note), 'fixture should start with a legacy body comment');
+  const migrated = core.setAgentContextProperty(note, ctx);
+  const fm = core.splitFrontmatter(migrated);
+  // pointer moved into the frontmatter…
+  assert.ok(fm.frontmatter.includes(core.AGENT_CONTEXT_MARKER));
+  // …and out of the body (no comment left)
+  assert.equal(core.agentContextCommentRange(migrated), null);
+  assert.ok(!fm.body.includes('%%'));
+  assert.ok(fm.body.includes('Real body'));
+  // idempotent after migration
+  assert.equal(core.setAgentContextProperty(migrated, ctx), migrated);
 });
 
-test('firstNonEmptyLine skips the whole hidden comment block, not just its %% lines', () => {
-  const note = '---\nvibe-kanban: issue\n---\n' + core.hiddenAgentContext('X.md') + '\n\nReal first line';
-  assert.equal(core.firstNonEmptyLine(note), 'Real first line');
+test('setAgentContextProperty handles a note with no frontmatter or an empty body', () => {
+  const ctx = 'X.md';
+  const noFm = core.setAgentContextProperty('Bare body', ctx);
+  assert.ok(noFm.startsWith('---\n'));
+  assert.ok(core.splitFrontmatter(noFm).frontmatter.includes(core.AGENT_CONTEXT_MARKER));
+  assert.ok(noFm.includes('Bare body'));
+  const empty = core.setAgentContextProperty('---\nvibe-kanban: issue\n---\n', ctx);
+  assert.ok(empty.startsWith('---\nvibe-kanban: issue\n'));
+  assert.ok(core.splitFrontmatter(empty).frontmatter.includes(core.AGENT_CONTEXT_MARKER));
+});
+
+test('stripLegacyAgentContextComment removes only a marked body comment', () => {
+  const note = '---\nvibe-kanban: issue\n---\n' + legacyBody('X.md') + '\n\nReal body';
+  const stripped = core.stripLegacyAgentContextComment(note);
+  assert.ok(!stripped.includes('%%'));
+  assert.ok(stripped.startsWith('---\nvibe-kanban: issue\n---\n'));
+  assert.ok(stripped.includes('Real body'));
+  // a plain user comment without the marker is left untouched
+  const userComment = '---\nvibe-kanban: issue\n---\n%% my own note %%\n\nBody';
+  assert.equal(core.stripLegacyAgentContextComment(userComment), userComment);
+});
+
+test('agentContextCommentRange finds a legacy body comment but ignores the frontmatter property', () => {
+  // null when absent / for an unrelated comment
+  assert.equal(core.agentContextCommentRange('no comments here'), null);
+  assert.equal(core.agentContextCommentRange('%% just a note to self %%\n\nBody'), null);
+  // the new frontmatter property is NOT a body comment, so it is ignored (its value has %%)
+  const withProperty = core.setAgentContextProperty('---\nvibe-kanban: issue\n---\n\nBody\n', 'X.md');
+  assert.equal(core.agentContextCommentRange(withProperty), null);
+  // a legacy body comment IS found, spanning exactly the %%…%% block
+  const legacy = '---\nvibe-kanban: issue\n---\n' + legacyBody('X.md') + '\n\nReal body';
+  const range = core.agentContextCommentRange(legacy);
+  assert.ok(range);
+  assert.equal(legacy.slice(range.from, range.from + 2), '%%');
+  assert.equal(legacy.slice(range.to - 2, range.to), '%%');
+  assert.ok(legacy.slice(range.from, range.to).includes(core.AGENT_CONTEXT_MARKER));
+  assert.ok(legacy.indexOf('Real body') >= range.to);
+});
+
+test('firstNonEmptyLine ignores the hidden pointer (property or legacy comment)', () => {
+  // property form: the pointer sits in frontmatter, which firstNonEmptyLine strips
+  const withProperty = core.setAgentContextProperty('---\nvibe-kanban: issue\n---\n\nReal first line', 'X.md');
+  assert.equal(core.firstNonEmptyLine(withProperty), 'Real first line');
+  // legacy comment form: stripComments removes the whole %%…%% block
+  const legacy = '---\nvibe-kanban: issue\n---\n' + legacyBody('X.md') + '\n\nReal first line';
+  assert.equal(core.firstNonEmptyLine(legacy), 'Real first line');
 });
 
 test('defaultAgentContextBody spells out the status protocol and AI Response format', () => {
