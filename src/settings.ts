@@ -21,7 +21,25 @@ export const DEFAULT_SETTINGS: ObsidianVibeKanbanSettings = {
   bypassPermissions: true,
   selfHealEnabled: true,
   bridgeRepoPath: 'Projects/Obsidian Vibe Kanban/plugin',
-  knownWorkspaces: []
+  knownWorkspaces: [],
+  worktreeRoot: '',
+  notificationsEnabled: true,
+  notifyOnCompletion: true,
+  notifyOnAttention: true,
+  notificationSound: false,
+  quietMode: false,
+  agentProfiles: [
+    { id: 'careful', name: 'Careful implementation', agent: 'claude-code', model: 'default', effort: 'max', bypassPermissions: false, environment: {}, instructions: 'Plan briefly, preserve user work, implement the task, and verify the result before reporting.' },
+    { id: 'fast', name: 'Fast local change', agent: 'claude-code', model: 'default', effort: 'high', bypassPermissions: true, environment: {}, instructions: 'Make the smallest complete change and run the focused checks.' },
+    { id: 'review', name: 'Read-only reviewer', agent: 'codex', model: 'default', effort: 'high', bypassPermissions: false, environment: {}, instructions: 'Review only. Do not edit files. Lead with concrete findings and cite paths.' }
+  ],
+  defaultProfile: '',
+  promptTags: [
+    { id: 'review', label: 'Review changes', prompt: 'Review the current changes. Lead with concrete findings, then suggest the smallest safe fixes.' },
+    { id: 'tests', label: 'Run tests', prompt: 'Run the focused tests for this task, fix failures caused by the change, and report the exact verification.' },
+    { id: 'explain', label: 'Explain', prompt: 'Explain the current implementation, its tradeoffs, and the next highest-risk edge case.' }
+  ],
+  processLogRetentionDays: 14
 };
 
 export class ObsidianVibeKanbanSettingTab extends PluginSettingTab {
@@ -74,6 +92,14 @@ export class ObsidianVibeKanbanSettingTab extends PluginSettingTab {
       .setDesc('One working directory per line. Used by the issue composer and inspector.')
       .addTextArea((text) => text.setValue(this.plugin.settings.knownWorkspaces.join('\n')).onChange(async (value) => {
         this.plugin.settings.knownWorkspaces = value.split(/\r?\n/).map((item) => item.trim()).filter(Boolean);
+        await this.plugin.saveSettings();
+      }));
+
+    new Setting(containerEl)
+      .setName('Worktree root')
+      .setDesc('Optional absolute parent directory for isolated card worktrees. Empty uses a conservative repository-local .vibe-kanban folder.')
+      .addText((text) => text.setPlaceholder('Automatic').setValue(this.plugin.settings.worktreeRoot).onChange(async (value) => {
+        this.plugin.settings.worktreeRoot = value.trim();
         await this.plugin.saveSettings();
       }));
 
@@ -134,6 +160,101 @@ export class ObsidianVibeKanbanSettingTab extends PluginSettingTab {
       .setDesc('When the agent bridge sees a Claude Code event type it does not understand yet (the CLI updated ahead of the parser), automatically dispatch a Claude session in the plugin repo to teach the bridge the new event and add a test. Runs autonomously in the plugin repo only (git-reversible); review the diff after.')
       .addToggle((toggle) => toggle.setValue(this.plugin.settings.selfHealEnabled).onChange(async (value) => {
         this.plugin.settings.selfHealEnabled = value;
+        await this.plugin.saveSettings();
+      }));
+
+    containerEl.createEl('h3', { text: 'Attention and notifications' });
+
+    new Setting(containerEl)
+      .setName('Desktop notifications')
+      .setDesc('Allow local desktop notifications for agent completion and requests for attention. No network service is used.')
+      .addToggle((toggle) => toggle.setValue(this.plugin.settings.notificationsEnabled).onChange(async (value) => {
+        this.plugin.settings.notificationsEnabled = value;
+        await this.plugin.saveSettings();
+      }));
+
+    new Setting(containerEl)
+      .setName('Notify on completion')
+      .addToggle((toggle) => toggle.setValue(this.plugin.settings.notifyOnCompletion).onChange(async (value) => {
+        this.plugin.settings.notifyOnCompletion = value;
+        await this.plugin.saveSettings();
+      }));
+
+    new Setting(containerEl)
+      .setName('Notify when attention is needed')
+      .addToggle((toggle) => toggle.setValue(this.plugin.settings.notifyOnAttention).onChange(async (value) => {
+        this.plugin.settings.notifyOnAttention = value;
+        await this.plugin.saveSettings();
+      }));
+
+    new Setting(containerEl)
+      .setName('Notification sound')
+      .setDesc('Play a short local tone with enabled notifications.')
+      .addToggle((toggle) => toggle.setValue(this.plugin.settings.notificationSound).onChange(async (value) => {
+        this.plugin.settings.notificationSound = value;
+        await this.plugin.saveSettings();
+      }));
+
+    new Setting(containerEl)
+      .setName('Quiet mode')
+      .setDesc('Keep attention badges and state, but suppress notices, desktop notifications, and sounds.')
+      .addToggle((toggle) => toggle.setValue(this.plugin.settings.quietMode).onChange(async (value) => {
+        this.plugin.settings.quietMode = value;
+        await this.plugin.saveSettings();
+      }));
+
+    containerEl.createEl('h3', { text: 'Profiles and prompt tags' });
+    containerEl.createEl('p', { text: 'Profiles and prompt tags are editable JSON so custom models, environment variables, and reusable instructions stay portable in the plugin settings.' });
+
+    new Setting(containerEl)
+      .setName('Default agent profile')
+      .setDesc('Profile ID applied to new cards. Empty keeps the ordinary agent/model/effort defaults.')
+      .addText((text) => text.setPlaceholder('None').setValue(this.plugin.settings.defaultProfile).onChange(async (value) => {
+        this.plugin.settings.defaultProfile = value.trim();
+        await this.plugin.saveSettings();
+      }));
+
+    new Setting(containerEl)
+      .setName('Agent profiles (JSON)')
+      .setDesc('Array of {id, name, agent, model, effort, bypassPermissions, environment, instructions}. Invalid JSON is rejected without overwriting the last valid profiles.')
+      .addTextArea((text) => {
+        text.inputEl.rows = 12;
+        text.setValue(JSON.stringify(this.plugin.settings.agentProfiles, null, 2)).onChange(async (value) => {
+          try {
+            const parsed = JSON.parse(value) as unknown;
+            if (!Array.isArray(parsed)) return;
+            this.plugin.settings.agentProfiles = parsed as typeof this.plugin.settings.agentProfiles;
+            await this.plugin.saveSettings();
+          } catch {
+            // Preserve the last valid value while the user is mid-edit.
+          }
+        });
+      });
+
+    new Setting(containerEl)
+      .setName('Prompt tags (JSON)')
+      .setDesc('Array of {id, label, prompt}. These appear in the chat composer and as slash commands.')
+      .addTextArea((text) => {
+        text.inputEl.rows = 9;
+        text.setValue(JSON.stringify(this.plugin.settings.promptTags, null, 2)).onChange(async (value) => {
+          try {
+            const parsed = JSON.parse(value) as unknown;
+            if (!Array.isArray(parsed)) return;
+            this.plugin.settings.promptTags = parsed as typeof this.plugin.settings.promptTags;
+            await this.plugin.saveSettings();
+          } catch {
+            // Preserve the last valid value while the user is mid-edit.
+          }
+        });
+      });
+
+    new Setting(containerEl)
+      .setName('Process log retention')
+      .setDesc('Days to retain completed process metadata and searchable local logs.')
+      .addText((text) => text.setValue(String(this.plugin.settings.processLogRetentionDays)).onChange(async (value) => {
+        const parsed = Number.parseInt(value, 10);
+        if (!Number.isFinite(parsed)) return;
+        this.plugin.settings.processLogRetentionDays = Math.max(1, Math.min(365, parsed));
         await this.plugin.saveSettings();
       }));
 

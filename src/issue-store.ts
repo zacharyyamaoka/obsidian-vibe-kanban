@@ -1,7 +1,7 @@
 import { type CachedMetadata, App, TFile, normalizePath } from 'obsidian';
 import { asString, asStringList, firstNonEmptyLine, setAgentContextProperty, isImageExtension, nextOrder, normalizeExtension, normalizePriority, normalizeStatus, selectPreviewCandidate, stripWikiSyntax, type PreviewCandidate } from './core';
 import { readAgentSessions } from './session-registry';
-import { ISSUE_MARKER, ISSUE_PROPERTIES, type AgentKind, type Effort, type IssueData, type IssuePreview, type IssuePriority, type IssueStatus, type NewIssueInput, type ObsidianVibeKanbanSettings } from './types';
+import { ISSUE_MARKER, ISSUE_PROPERTIES, type AgentKind, type AttentionReason, type Effort, type IssueData, type IssuePreview, type IssuePriority, type IssueStatus, type NewIssueInput, type ObsidianVibeKanbanSettings } from './types';
 
 function now(): string {
   return new Date().toISOString();
@@ -26,6 +26,15 @@ function safeFilename(value: string): string {
 
 function propertyValue(frontmatter: Record<string, unknown> | undefined, key: string): unknown {
   return frontmatter?.[key];
+}
+
+function asBoolean(value: unknown): boolean {
+  return value === true || (typeof value === 'string' && value.toLowerCase() === 'true');
+}
+
+function attentionReason(value: unknown): AttentionReason {
+  const candidate = asString(value) as AttentionReason;
+  return ['', 'approval', 'question', 'failure', 'conflict', 'review'].includes(candidate) ? candidate : '';
 }
 
 export class IssueStore {
@@ -87,8 +96,20 @@ export class IssueStore {
       session,
       sessions,
       branch: asString(propertyValue(frontmatter, ISSUE_PROPERTIES.branch)),
+      repository: asString(propertyValue(frontmatter, ISSUE_PROPERTIES.repository)),
+      targetBranch: asString(propertyValue(frontmatter, ISSUE_PROPERTIES.targetBranch)),
+      worktree: asString(propertyValue(frontmatter, ISSUE_PROPERTIES.worktree)),
+      pullRequest: asString(propertyValue(frontmatter, ISSUE_PROPERTIES.pullRequest)),
+      pullRequestState: asString(propertyValue(frontmatter, ISSUE_PROPERTIES.pullRequestState)),
+      profile: asString(propertyValue(frontmatter, ISSUE_PROPERTIES.profile)),
+      needsAttention: asBoolean(propertyValue(frontmatter, ISSUE_PROPERTIES.needsAttention)),
+      attentionReason: attentionReason(propertyValue(frontmatter, ISSUE_PROPERTIES.attentionReason)),
+      attentionDetail: asString(propertyValue(frontmatter, ISSUE_PROPERTIES.attentionDetail)),
       parent: asString(propertyValue(frontmatter, ISSUE_PROPERTIES.parent)),
       related: asStringList(propertyValue(frontmatter, ISSUE_PROPERTIES.related)),
+      blockedBy: asStringList(propertyValue(frontmatter, ISSUE_PROPERTIES.blockedBy)),
+      blocks: asStringList(propertyValue(frontmatter, ISSUE_PROPERTIES.blocks)),
+      duplicates: asStringList(propertyValue(frontmatter, ISSUE_PROPERTIES.duplicates)),
       description: asString(propertyValue(frontmatter, ISSUE_PROPERTIES.description)),
       excerpt: firstNonEmptyLine(markdown),
       preview: this.resolvePreview(file, cache, frontmatter),
@@ -172,6 +193,21 @@ export class IssueStore {
       frontmatter[ISSUE_PROPERTIES.agent] = defaults.agent;
       frontmatter[ISSUE_PROPERTIES.model] = defaults.model;
       frontmatter[ISSUE_PROPERTIES.effort] = defaults.effort;
+      frontmatter[ISSUE_PROPERTIES.branch] ??= '';
+      frontmatter[ISSUE_PROPERTIES.repository] ??= '';
+      frontmatter[ISSUE_PROPERTIES.targetBranch] ??= '';
+      frontmatter[ISSUE_PROPERTIES.worktree] ??= '';
+      frontmatter[ISSUE_PROPERTIES.pullRequest] ??= '';
+      frontmatter[ISSUE_PROPERTIES.pullRequestState] ??= '';
+      frontmatter[ISSUE_PROPERTIES.profile] ??= this.settings.defaultProfile;
+      frontmatter[ISSUE_PROPERTIES.needsAttention] ??= false;
+      frontmatter[ISSUE_PROPERTIES.attentionReason] ??= '';
+      frontmatter[ISSUE_PROPERTIES.attentionDetail] ??= '';
+      frontmatter[ISSUE_PROPERTIES.parent] ??= '';
+      frontmatter[ISSUE_PROPERTIES.related] ??= [];
+      frontmatter[ISSUE_PROPERTIES.blockedBy] ??= [];
+      frontmatter[ISSUE_PROPERTIES.blocks] ??= [];
+      frontmatter[ISSUE_PROPERTIES.duplicates] ??= [];
       frontmatter[ISSUE_PROPERTIES.created] ??= now();
       frontmatter[ISSUE_PROPERTIES.modified] = now();
     });
@@ -181,7 +217,7 @@ export class IssueStore {
     }
   }
 
-  async update(file: TFile, patch: Partial<Pick<IssueData, 'status' | 'priority' | 'order' | 'contexts' | 'workspace' | 'agent' | 'model' | 'effort' | 'session' | 'sessions' | 'branch' | 'parent' | 'related'>>): Promise<void> {
+  async update(file: TFile, patch: Partial<Pick<IssueData, 'status' | 'priority' | 'order' | 'contexts' | 'workspace' | 'agent' | 'model' | 'effort' | 'session' | 'sessions' | 'branch' | 'repository' | 'targetBranch' | 'worktree' | 'pullRequest' | 'pullRequestState' | 'profile' | 'needsAttention' | 'attentionReason' | 'attentionDetail' | 'parent' | 'related' | 'blockedBy' | 'blocks' | 'duplicates'>>): Promise<void> {
     await this.app.fileManager.processFrontMatter(file, (frontmatter) => {
       for (const [key, value] of Object.entries(patch)) {
         const property = ISSUE_PROPERTIES[key as keyof typeof ISSUE_PROPERTIES];
@@ -237,8 +273,20 @@ export class IssueStore {
       `${ISSUE_PROPERTIES.model}: ${yamlQuote(input.model)}`,
       `${ISSUE_PROPERTIES.effort}: ${input.effort}`,
       `${ISSUE_PROPERTIES.branch}: ''`,
+      `${ISSUE_PROPERTIES.repository}: ''`,
+      `${ISSUE_PROPERTIES.targetBranch}: ''`,
+      `${ISSUE_PROPERTIES.worktree}: ''`,
+      `${ISSUE_PROPERTIES.pullRequest}: ''`,
+      `${ISSUE_PROPERTIES.pullRequestState}: ''`,
+      `${ISSUE_PROPERTIES.profile}: ${yamlQuote(input.profile ?? this.settings.defaultProfile)}`,
+      `${ISSUE_PROPERTIES.needsAttention}: false`,
+      `${ISSUE_PROPERTIES.attentionReason}: ''`,
+      `${ISSUE_PROPERTIES.attentionDetail}: ''`,
       input.parent ? `${ISSUE_PROPERTIES.parent}: ${yamlQuote(input.parent)}` : `${ISSUE_PROPERTIES.parent}: ''`,
       `${ISSUE_PROPERTIES.related}: []`,
+      `${ISSUE_PROPERTIES.blockedBy}: []`,
+      `${ISSUE_PROPERTIES.blocks}: []`,
+      `${ISSUE_PROPERTIES.duplicates}: []`,
       // Left blank on purpose: the card falls back to the note body until you or
       // an agent curates a short `vibe-description`. The full text lives in the body.
       `${ISSUE_PROPERTIES.description}: ''`,

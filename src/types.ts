@@ -15,8 +15,20 @@ export const ISSUE_PROPERTIES = {
   /** YAML-native index of every agent conversation attached to this card. */
   sessions: 'vibe-sessions',
   branch: 'vibe-branch',
+  repository: 'vibe-repository',
+  targetBranch: 'vibe-target-branch',
+  worktree: 'vibe-worktree',
+  pullRequest: 'vibe-pull-request',
+  pullRequestState: 'vibe-pull-request-state',
+  profile: 'vibe-profile',
+  needsAttention: 'vibe-needs-attention',
+  attentionReason: 'vibe-attention-reason',
+  attentionDetail: 'vibe-attention-detail',
   parent: 'vibe-parent',
   related: 'vibe-related',
+  blockedBy: 'vibe-blocked-by',
+  blocks: 'vibe-blocks',
+  duplicates: 'vibe-duplicates',
   description: 'vibe-description',
   preview: 'vibe-preview',
   /**
@@ -39,6 +51,7 @@ export type IssueStatus =
 
 export type IssuePriority = 'none' | 'urgent' | 'high' | 'medium' | 'low';
 export type AgentKind = 'claude-code' | 'codex' | 'manual';
+export type AttentionReason = '' | 'approval' | 'question' | 'failure' | 'conflict' | 'review';
 /**
  * Effort vocabulary — the union of every CLI's reasoning levels so a card can hold
  * whichever provider it targets. Claude's `--effort` takes low/medium/high/xhigh/max;
@@ -109,8 +122,22 @@ export interface IssueData {
   sessions: import('./session-registry').AgentSessionRecord[];
   /** Git branch the agent should work on. Empty = the workspace's current branch. */
   branch: string;
+  /** Canonical Git root, target base branch, and isolated worktree selected for the card. */
+  repository: string;
+  targetBranch: string;
+  worktree: string;
+  pullRequest: string;
+  pullRequestState: string;
+  profile: string;
+  /** Durable, Base-filterable attention signal. */
+  needsAttention: boolean;
+  attentionReason: AttentionReason;
+  attentionDetail: string;
   parent: string;
   related: string[];
+  blockedBy: string[];
+  blocks: string[];
+  duplicates: string[];
   description: string;
   excerpt: string;
   preview: IssuePreview | null;
@@ -131,6 +158,26 @@ export interface NewIssueInput {
   model: string;
   effort: Effort;
   parent?: string;
+  profile?: string;
+}
+
+export interface AgentProfile {
+  id: string;
+  name: string;
+  agent: AgentKind;
+  model: string;
+  effort: Effort;
+  bypassPermissions: boolean;
+  /** Optional environment additions passed only to the selected runner. */
+  environment: Record<string, string>;
+  /** Optional instruction prepended to the first turn (for plan/review profiles). */
+  instructions: string;
+}
+
+export interface PromptTag {
+  id: string;
+  label: string;
+  prompt: string;
 }
 
 export interface NewBoardInput {
@@ -177,4 +224,15 @@ export interface ObsidianVibeKanbanSettings {
   selfHealEnabled: boolean;
   bridgeRepoPath: string;
   knownWorkspaces: string[];
+  /** Root used for card-owned worktrees. Empty chooses `<repo>/.vibe-kanban`. */
+  worktreeRoot: string;
+  notificationsEnabled: boolean;
+  notifyOnCompletion: boolean;
+  notifyOnAttention: boolean;
+  notificationSound: boolean;
+  quietMode: boolean;
+  agentProfiles: AgentProfile[];
+  defaultProfile: string;
+  promptTags: PromptTag[];
+  processLogRetentionDays: number;
 }

@@ -22,7 +22,18 @@ export interface TimelineEntry {
 
 export type BridgeEvent =
   | { type: 'entry'; mode: 'merge' | 'append'; entry: TimelineEntry }
-  | { type: 'session'; sessionId: string; model?: string }
+  | {
+      type: 'session';
+      /** Stable Vibe Kanban transcript identity. */
+      sessionId: string;
+      /** Provider-native identity (Claude session id or Codex thread id). */
+      providerSessionId?: string;
+      provider?: AgentProvider;
+      /** Actual model reported by the provider after resolving `default`. */
+      model?: string;
+      /** Whether this bridge rejoined an existing provider-native conversation. */
+      resumed?: boolean;
+    }
   | { type: 'phase'; phase: 'running' | 'done' | 'error' | 'stopped'; elapsedMs?: number }
   // Every raw CLI event, before normalization. The UI keeps these in a
   // collapsible drawer so a protocol change (new/renamed event) is always
@@ -34,6 +45,7 @@ export type BridgeEvent =
 const KNOWN_EVENT_TYPES = new Set(['system', 'stream_event', 'assistant', 'user', 'control_request', 'result', 'control_cancel_request', 'rate_limit_event']);
 
 export type Emit = (event: BridgeEvent) => void;
+export type AgentProvider = 'claude-code' | 'codex';
 
 /**
  * The one verb both provider bridges answer to. The panel and the detached worker
@@ -43,9 +55,12 @@ export type Emit = (event: BridgeEvent) => void;
  * outcome (running / done / error) arrives as an emitted `BridgeEvent`.
  */
 export interface AgentBridge {
+  readonly provider: AgentProvider;
   sessionId: string;
+  /** Provider-native resumable identity. It may differ from the transcript id. */
+  readonly providerSessionId?: string;
   active: boolean;
-  sendPrompt(prompt: string, effort: string): void;
+  sendPrompt(prompt: string, effort: string, model?: string): void;
   approve(requestId: string, decision: 'accept' | 'acceptForSession' | 'decline'): void;
   interrupt(): void;
   close(): void;
@@ -109,6 +124,17 @@ export function subscriptionEnv(base: Record<string, string | undefined>): Recor
 }
 
 /**
+ * `default` is a UI sentinel, not a model slug. Omitting it lets the installed
+ * provider resolve its configured default and report the concrete model back in
+ * the session event. Explicit slugs are trimmed and forwarded byte-for-byte.
+ */
+export function normalizeRunnerModel(model: unknown): string | undefined {
+  if (typeof model !== 'string') return undefined;
+  const selected = model.trim();
+  return !selected || selected.toLowerCase() === 'default' ? undefined : selected;
+}
+
+/**
  * The prompt for a self-heal session: when the drawer flags an event type this
  * parser doesn't know, we dispatch this to a `claude` running in the plugin's own
  * repo so it can teach the bridge the new event — a bridge that repairs itself.
@@ -149,7 +175,8 @@ export function claudeCommand(
   sessionId: string,
   hasHistory: boolean,
   effort: string,
-  permissionMode: PermissionMode = 'bypass'
+  permissionMode: PermissionMode = 'bypass',
+  model?: string
 ): string[] {
   const command = ['-p'];
   if (permissionMode === 'bypass') {
@@ -169,6 +196,8 @@ export function claudeCommand(
     '--replay-user-messages',
     '--effort', effort
   );
+  const selectedModel = normalizeRunnerModel(model);
+  if (selectedModel) command.push('--model', selectedModel);
   command.push(hasHistory ? '--resume' : '--session-id', sessionId);
   return command;
 }
@@ -180,7 +209,11 @@ function uid(prefix: string): string {
 }
 
 export class ClaudeBridge implements AgentBridge {
+  readonly provider = 'claude-code' as const;
   sessionId: string;
+  get providerSessionId(): string {
+    return this.sessionId;
+  }
   active = false;
   private proc: ChildProcessLike | null = null;
   private buffer = '';
@@ -205,6 +238,8 @@ export class ClaudeBridge implements AgentBridge {
       // How tools are gated. Defaults to 'bypass' (no approval prompts ever). Set
       // 'supervised' to route each tool through the Approve/Deny panel.
       permissionMode?: PermissionMode;
+      /** Optional concrete model slug. `default`/blank deliberately means omit. */
+      model?: string;
     }
   ) {
     this.sessionId = opts.sessionId;
@@ -212,7 +247,7 @@ export class ClaudeBridge implements AgentBridge {
   }
 
   /** Spawn a turn, resumed by session id, and stream the user's message in. */
-  sendPrompt(prompt: string, effort: string): void {
+  sendPrompt(prompt: string, effort: string, model = this.opts.model): void {
     if (this.active) throw new Error('Claude already has an active turn');
     this.startedAt = nowMs();
     this.active = true;
@@ -223,7 +258,7 @@ export class ClaudeBridge implements AgentBridge {
     // dropped) to enforce the no-API-key guarantee.
     const ambient = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {};
     const env = { ...ambient, ...(this.opts.env ?? {}), NO_COLOR: '1', TERM: 'dumb' };
-    this.proc = this.opts.spawn('claude', claudeCommand(this.sessionId, this.hasHistory, effort, this.opts.permissionMode ?? 'bypass'), {
+    this.proc = this.opts.spawn('claude', claudeCommand(this.sessionId, this.hasHistory, effort, this.opts.permissionMode ?? 'bypass', model), {
       cwd: this.opts.cwd || undefined,
       env,
       stdio: ['pipe', 'pipe', 'pipe']
@@ -314,7 +349,14 @@ export class ClaudeBridge implements AgentBridge {
     if (type === 'system') {
       if (payload.session_id) {
         this.sessionId = String(payload.session_id);
-        this.opts.emit({ type: 'session', sessionId: this.sessionId, model: payload.model as string | undefined });
+        this.opts.emit({
+          type: 'session',
+          sessionId: this.sessionId,
+          providerSessionId: this.sessionId,
+          provider: this.provider,
+          model: payload.model as string | undefined,
+          resumed: this.hasHistory
+        });
       }
     } else if (type === 'stream_event') {
       this.handleStreamEvent((payload.event as Record<string, unknown>) ?? {});
