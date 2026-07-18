@@ -1,0 +1,142 @@
+import type { AgentKind, Effort } from './types';
+
+/**
+ * A card can own more than one agent conversation.  The old `vibe-session`
+ * field remains the selected session for compatibility; `vibe-sessions` is the
+ * durable, YAML-native session index rendered as tabs and history in the dock.
+ */
+export type AgentSessionPhase = 'idle' | 'running' | 'done' | 'error' | 'stopped';
+
+export interface AgentSessionRecord {
+  id: string;
+  title: string;
+  agent: AgentKind;
+  model: string;
+  effort: Effort;
+  /** Has this UUID ever been handed to an agent CLI? */
+  started: boolean;
+  phase: AgentSessionPhase;
+  created: string;
+  updated: string;
+  archived?: boolean;
+}
+
+export interface SessionDefaults {
+  session: string;
+  agent: AgentKind;
+  model: string;
+  effort: Effort;
+}
+
+const SESSION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const PHASES = new Set<AgentSessionPhase>(['idle', 'running', 'done', 'error', 'stopped']);
+const AGENTS = new Set<AgentKind>(['claude-code', 'codex', 'manual']);
+const EFFORTS = new Set<Effort>(['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+
+function text(value: unknown, fallback = ''): string {
+  return typeof value === 'string' ? value.trim() : fallback;
+}
+
+function agent(value: unknown, fallback: AgentKind): AgentKind {
+  const candidate = text(value);
+  return AGENTS.has(candidate as AgentKind) ? candidate as AgentKind : fallback;
+}
+
+function effort(value: unknown, fallback: Effort): Effort {
+  const candidate = text(value);
+  return EFFORTS.has(candidate as Effort) ? candidate as Effort : fallback;
+}
+
+function phase(value: unknown): AgentSessionPhase {
+  const candidate = text(value);
+  return PHASES.has(candidate as AgentSessionPhase) ? candidate as AgentSessionPhase : 'idle';
+}
+
+export function isAgentSessionId(value: unknown): value is string {
+  return typeof value === 'string' && SESSION_ID_RE.test(value.trim());
+}
+
+/** A concise, tab-safe title derived from the first user request. */
+export function sessionTitle(value: string, fallback = 'New agent'): string {
+  const firstLine = value.replace(/\s+/g, ' ').trim();
+  if (!firstLine) return fallback;
+  return firstLine.slice(0, 56);
+}
+
+/**
+ * Parse the YAML value defensively.  A pre-refactor card has only `vibe-session`;
+ * surface that historic conversation as a readable Main tab rather than losing it.
+ */
+export function readAgentSessions(value: unknown, defaults: SessionDefaults): AgentSessionRecord[] {
+  const raw = Array.isArray(value) ? value : [];
+  const records: AgentSessionRecord[] = [];
+  const seen = new Set<string>();
+  for (const candidate of raw) {
+    if (!candidate || typeof candidate !== 'object') continue;
+    const row = candidate as Record<string, unknown>;
+    const id = text(row.id);
+    if (!isAgentSessionId(id) || seen.has(id)) continue;
+    seen.add(id);
+    records.push({
+      id,
+      title: sessionTitle(text(row.title), 'New agent'),
+      agent: agent(row.agent, defaults.agent),
+      model: text(row.model, defaults.model) || defaults.model,
+      effort: effort(row.effort, defaults.effort),
+      // Records created before this field existed necessarily refer to a session
+      // that was started already; treat them as resumable.
+      started: typeof row.started === 'boolean' ? row.started : true,
+      phase: phase(row.phase),
+      created: text(row.created),
+      updated: text(row.updated),
+      archived: row.archived === true
+    });
+  }
+  if (!records.length && isAgentSessionId(defaults.session)) {
+    records.push({
+      id: defaults.session,
+      title: 'Main',
+      agent: defaults.agent,
+      model: defaults.model,
+      effort: defaults.effort,
+      started: true,
+      phase: 'idle',
+      created: '',
+      updated: ''
+    });
+  }
+  return records;
+}
+
+export function newAgentSession(input: {
+  id: string;
+  agent: AgentKind;
+  model: string;
+  effort: Effort;
+  now: string;
+  title?: string;
+}): AgentSessionRecord {
+  return {
+    id: input.id,
+    title: sessionTitle(input.title ?? '', 'New agent'),
+    agent: input.agent,
+    model: input.model || 'default',
+    effort: input.effort,
+    started: false,
+    phase: 'idle',
+    created: input.now,
+    updated: input.now
+  };
+}
+
+export function replaceAgentSession(
+  sessions: AgentSessionRecord[],
+  id: string,
+  patch: Partial<Omit<AgentSessionRecord, 'id'>>
+): AgentSessionRecord[] {
+  return sessions.map((session) => session.id === id ? { ...session, ...patch } : session);
+}
+
+export function visibleAgentSessions(sessions: AgentSessionRecord[]): AgentSessionRecord[] {
+  return sessions.filter((session) => !session.archived);
+}

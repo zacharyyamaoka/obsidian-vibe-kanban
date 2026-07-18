@@ -180,6 +180,24 @@ export class TranscriptStore {
     return this.model;
   }
 
+  /**
+   * Re-read a transcript that may be owned by the detached background worker.
+   *
+   * Normal panel events mutate the active model in memory, so we never replace a
+   * dirty model (that would lose a foreground write). A background turn, however,
+   * has exactly one writer — the worker — and this lets a freshly reopened panel
+   * render its latest atomic snapshot without restarting Obsidian again.
+   */
+  async refresh(session: string, issuePath = ''): Promise<TranscriptModel | null> {
+    if (!session) return null;
+    if (this.model?.session === session && this.dirty) return this.model;
+    const loaded = await this.load(session);
+    if (!loaded) return this.model?.session === session ? this.model : null;
+    if (issuePath) loaded.issuePath = issuePath;
+    if (this.model?.session === session) this.model = loaded;
+    return loaded;
+  }
+
   /** Fold an event into the active model and schedule a debounced flush. */
   record(event: TranscriptEvent): void {
     if (!this.model) return;

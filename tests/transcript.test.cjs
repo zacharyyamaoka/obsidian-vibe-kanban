@@ -128,6 +128,28 @@ test('reopening the same session keeps unflushed in-memory history (no reload cl
   assert.equal(model.items[0].text, 'one');
 });
 
+test('refresh adopts an atomic background-worker snapshot without clobbering local pending work', async () => {
+  const { store, files } = fakeStore();
+  await store.open('background-session', 'Cards/OVK-23.md');
+
+  const workerSnapshot = t.reduceTranscript('background-session', 'Cards/OVK-23.md', [
+    { type: 'user', text: 'Keep going while I restart Obsidian' },
+    { type: 'entry', mode: 'merge', entry: { id: 'a1', kind: 'assistant', title: 'Claude', content: 'Still running.', status: 'streaming' } },
+    { type: 'phase', phase: 'running' }
+  ]);
+  workerSnapshot.updated = 2000;
+  files.set(store.pathFor('background-session'), JSON.stringify(workerSnapshot));
+
+  const refreshed = await store.refresh('background-session', 'Cards/OVK-23.md');
+  assert.equal(refreshed.items[1].entry.content, 'Still running.');
+  assert.equal(store.current().items[0].text, 'Keep going while I restart Obsidian');
+
+  // Foreground/supervised updates stay authoritative until they are flushed.
+  store.record({ type: 'user', text: 'local draft' });
+  const untouched = await store.refresh('background-session', 'Cards/OVK-23.md');
+  assert.equal(untouched.items.at(-1).text, 'local draft');
+});
+
 test('close() flushes pending changes even without the debounce firing', async () => {
   const { store, files } = fakeStore();
   await store.open('s2', 'p.md');

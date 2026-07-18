@@ -23,6 +23,20 @@ const context = await esbuild.context({
   outfile: path.join(installDir, 'main.js')
 });
 
+// The agent worker is a deliberately separate Node process. Unlike
+// main.js it has no Obsidian imports and is started detached, so a card's Claude
+// turn can keep running after the app (and this renderer bundle) exits.
+const workerContext = await esbuild.context({
+  entryPoints: [path.join(root, 'src/agent-worker.ts')],
+  bundle: true,
+  platform: 'node',
+  format: 'cjs',
+  target: 'es2022',
+  logLevel: 'info',
+  sourcemap: 'inline',
+  outfile: path.join(installDir, 'agent-worker.js')
+});
+
 await fs.mkdir(installDir, { recursive: true });
 await Promise.all([
   fs.copyFile(path.join(root, 'manifest.json'), path.join(installDir, 'manifest.json')),
@@ -31,8 +45,11 @@ await Promise.all([
 
 if (watch) {
   await context.watch();
+  await workerContext.watch();
   console.log(`Watching Obsidian Vibe Kanban → ${installDir}`);
 } else {
   await context.rebuild();
+  await workerContext.rebuild();
   await context.dispose();
+  await workerContext.dispose();
 }

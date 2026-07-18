@@ -482,6 +482,9 @@ export class VibeKanbanBasesView extends BasesView {
     // This is a modal-less "Untitled" quick-create, so land the cursor on the inline
     // title (selected) exactly like Ctrl+N — the user names the card without a second click.
     await this.plugin.openIssue(file, undefined, { focusTitle: true });
+    // The card stays a normal note; the card-aware right dock is now the only place
+    // an agent is started or resumed, so opening a new card reveals it immediately.
+    await this.plugin.openAgentChat(file);
   }
 
   /**

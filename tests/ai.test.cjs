@@ -37,7 +37,9 @@ test('the prompt carries identity, card facts, the protocol, and the note link',
   assert.match(prompt, /Claude Code · Opus 4\.8 · high/);
   assert.match(prompt, /Context notes: \[\[PROJECT - Obsidian Vibe Kanban\]\]/);
   assert.ok(prompt.includes(core.issueAgentContract()), 'embeds the shared contract verbatim');
-  assert.match(prompt, /Issue note: \[\[Ship the AI dock\]\]/);
+  // The agent must get the card's real path, not just a wikilink — otherwise it
+  // guesses the folder (dropping Issues/) and the Read fails. See OVK requirement.
+  assert.match(prompt, /Issue note: \[\[Ship the AI dock\]\] — Issues\/Ship the AI dock\.md/);
 });
 
 test('the prompt prefers a curated description, then the body excerpt, then a fallback', () => {

@@ -12,6 +12,8 @@ export const ISSUE_PROPERTIES = {
   model: 'vibe-model',
   effort: 'vibe-effort',
   session: 'vibe-session',
+  /** YAML-native index of every agent conversation attached to this card. */
+  sessions: 'vibe-sessions',
   branch: 'vibe-branch',
   parent: 'vibe-parent',
   related: 'vibe-related',
@@ -95,7 +97,10 @@ export interface IssueData {
   agent: AgentKind;
   model: string;
   effort: Effort;
+  /** The selected/resumable session retained for legacy integrations. */
   session: string;
+  /** Every agent session attached to this card, including archived history. */
+  sessions: import('./session-registry').AgentSessionRecord[];
   /** Git branch the agent should work on. Empty = the workspace's current branch. */
   branch: string;
   parent: string;

@@ -92,7 +92,7 @@ export class ObsidianVibeKanbanSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('Default model')
-      .setDesc('A label recorded on the issue, for example “Opus 4.8” or “gpt-5.6”.')
+      .setDesc('Model recorded on new cards, and the concrete model the card “Default” choice resolves to (e.g. “Opus 4.8”). Leave as “default” to follow the most-capable listed model.')
       .addText((text) => text.setValue(this.plugin.settings.defaultModel).onChange(async (value) => {
         this.plugin.settings.defaultModel = value.trim() || 'default';
         await this.plugin.saveSettings();

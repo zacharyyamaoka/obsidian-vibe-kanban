@@ -1,5 +1,6 @@
 import { type CachedMetadata, App, TFile, normalizePath } from 'obsidian';
 import { asString, asStringList, firstNonEmptyLine, insertAgentContextIntoNote, isImageExtension, nextOrder, normalizeExtension, normalizePriority, normalizeStatus, selectPreviewCandidate, stripWikiSyntax, type PreviewCandidate } from './core';
+import { readAgentSessions } from './session-registry';
 import { ISSUE_MARKER, ISSUE_PROPERTIES, type AgentKind, type Effort, type IssueData, type IssuePreview, type IssuePriority, type IssueStatus, type NewIssueInput, type ObsidianVibeKanbanSettings } from './types';
 
 function now(): string {
@@ -52,6 +53,24 @@ export class IssueStore {
     const markdown = await this.app.vault.cachedRead(file);
     const rawLinks = Object.keys(this.app.metadataCache.resolvedLinks[file.path] ?? {});
     const tags = asStringList(propertyValue(frontmatter, 'tags')).map((tag) => tag.replace(/^#/, ''));
+    // Early plugin builds wrote `claude`; normalize it into the public
+    // `claude-code` identifier so legacy cards become valid session tabs.
+    const configuredAgent = asString(propertyValue(frontmatter, ISSUE_PROPERTIES.agent), 'claude-code') || 'claude-code';
+    const agent: AgentKind = configuredAgent === 'codex' || configuredAgent === 'manual'
+      ? configuredAgent
+      : 'claude-code';
+    const model = asString(propertyValue(frontmatter, ISSUE_PROPERTIES.model), 'default');
+    const effort = (asString(propertyValue(frontmatter, ISSUE_PROPERTIES.effort), 'high') || 'high') as Effort;
+    const legacySession = asString(propertyValue(frontmatter, ISSUE_PROPERTIES.session));
+    const sessions = readAgentSessions(propertyValue(frontmatter, ISSUE_PROPERTIES.sessions), {
+      session: legacySession,
+      agent,
+      model,
+      effort
+    });
+    const session = sessions.some((candidate) => candidate.id === legacySession)
+      ? legacySession
+      : sessions.find((candidate) => !candidate.archived)?.id ?? legacySession;
     return {
       path: file.path,
       basename: file.basename,
@@ -62,10 +81,11 @@ export class IssueStore {
       contexts: asStringList(propertyValue(frontmatter, ISSUE_PROPERTIES.contexts)),
       tags,
       workspace: asString(propertyValue(frontmatter, ISSUE_PROPERTIES.workspace)),
-      agent: (asString(propertyValue(frontmatter, ISSUE_PROPERTIES.agent), 'claude-code') || 'claude-code') as AgentKind,
-      model: asString(propertyValue(frontmatter, ISSUE_PROPERTIES.model), 'default'),
-      effort: (asString(propertyValue(frontmatter, ISSUE_PROPERTIES.effort), 'high') || 'high') as Effort,
-      session: asString(propertyValue(frontmatter, ISSUE_PROPERTIES.session)),
+      agent,
+      model,
+      effort,
+      session,
+      sessions,
       branch: asString(propertyValue(frontmatter, ISSUE_PROPERTIES.branch)),
       parent: asString(propertyValue(frontmatter, ISSUE_PROPERTIES.parent)),
       related: asStringList(propertyValue(frontmatter, ISSUE_PROPERTIES.related)),
@@ -161,7 +181,7 @@ export class IssueStore {
     }
   }
 
-  async update(file: TFile, patch: Partial<Pick<IssueData, 'status' | 'priority' | 'order' | 'contexts' | 'workspace' | 'agent' | 'model' | 'effort' | 'session' | 'branch' | 'parent' | 'related'>>): Promise<void> {
+  async update(file: TFile, patch: Partial<Pick<IssueData, 'status' | 'priority' | 'order' | 'contexts' | 'workspace' | 'agent' | 'model' | 'effort' | 'session' | 'sessions' | 'branch' | 'parent' | 'related'>>): Promise<void> {
     await this.app.fileManager.processFrontMatter(file, (frontmatter) => {
       for (const [key, value] of Object.entries(patch)) {
         const property = ISSUE_PROPERTIES[key as keyof typeof ISSUE_PROPERTIES];

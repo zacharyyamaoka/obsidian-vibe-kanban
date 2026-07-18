@@ -562,6 +562,6 @@ export function buildIssuePrompt(issue: IssueData): string {
     '## Protocol',
     issueAgentContract(),
     '',
-    `Issue note: [[${issue.basename}]]`
+    `Issue note: [[${issue.basename}]] — ${issue.path}`
   ].join('\n');
 }

@@ -1,6 +1,7 @@
 import { Keymap, MarkdownView, Notice, Platform, Plugin, TFile, TFolder, WorkspaceLeaf, normalizePath, setIcon } from 'obsidian';
 import { VIBE_KANBAN_AGENT_VIEW_TYPE, VibeKanbanAgentView } from './agent-chat-view';
 import { ClaudeBridge, buildSelfHealPrompt, subscriptionEnv, type SpawnLike } from './agent-bridge';
+import { backgroundJobPath, backgroundRunPath, backgroundRunsDir, isBackgroundRunActive, isBackgroundRunState, type BackgroundRunJob, type BackgroundRunState } from './agent-background';
 import { VIBE_KANBAN_AI_VIEW_TYPE, VibeKanbanAiView } from './ai-view';
 import { isSessionId, newSessionId, resumePlan, sessionShellCommand, startPlan, terminalArgv } from './agent-session';
 import { VIBE_KANBAN_BASE_VIEW_TYPE, VibeKanbanBasesView } from './bases-board';
@@ -51,12 +52,14 @@ const PROVIDER_LABELS: Record<AgentKind, string> = { 'claude-code': 'Claude', co
 const PROVIDER_OPTIONS: [AgentKind, string][] = [['claude-code', 'Claude Code'], ['codex', 'Codex'], ['manual', 'Manual']];
 
 /** Model presets offered in the model word's picker — the real, current models each
- *  CLI exposes (Claude family; Codex slugs from `~/.codex/models_cache.json`). The
- *  card `model` is a display/prompt string, so "Custom…" keeps free-text too. */
+ *  CLI exposes (Claude family, most-capable first; Codex slugs from
+ *  `~/.codex/models_cache.json`). These are the concrete models only: the picker
+ *  renders a separate "Default" annotation row above them (Claude-Code style), so
+ *  `default` is no longer a list item. */
 const MODEL_PRESETS: Record<AgentKind, string[]> = {
-  'claude-code': ['default', 'Opus 4.8', 'Sonnet 5', 'Haiku 4.5', 'Fable 5'],
-  codex: ['default', 'gpt-5.6-terra', 'gpt-5.6-sol', 'gpt-5.6-luna', 'gpt-5.5', 'gpt-5.4', 'gpt-5.4-mini', 'gpt-5.3-codex-spark'],
-  manual: ['default']
+  'claude-code': ['Opus 4.8', 'Sonnet 5', 'Haiku 4.5', 'Fable 5'],
+  codex: ['gpt-5.6-terra', 'gpt-5.6-sol', 'gpt-5.6-luna', 'gpt-5.5', 'gpt-5.4', 'gpt-5.4-mini', 'gpt-5.3-codex-spark'],
+  manual: []
 };
 
 /** Capitalise the stored (lowercase) effort for display: `high` → `High`. */
@@ -64,10 +67,26 @@ function effortDisplay(effort: string): string {
   return effort ? effort.charAt(0).toUpperCase() + effort.slice(1) : 'High';
 }
 
-/** The launcher always exposes a readable model label, never the stored `default`
- * sentinel. This is the text that must change immediately after a picker choice. */
-function modelDisplay(model: string): string {
-  return model === 'default' ? 'Default' : model;
+/** The concrete model the "Default" choice resolves to, so the card can say which
+ * model it will actually use instead of the bare word `default`. For Claude Code this
+ * follows the `defaultModel` setting (point it at whatever your `claude` default is);
+ * any non-concrete setting falls back to the most-capable listed preset. Other agents
+ * resolve to their first listed preset. */
+function resolvedDefaultModel(agent: AgentKind, settings: ObsidianVibeKanbanSettings): string {
+  if (agent === 'claude-code') {
+    const configured = (settings.defaultModel ?? '').trim();
+    if (configured && configured.toLowerCase() !== 'default') return configured;
+    return MODEL_PRESETS['claude-code'][0] ?? 'Opus 4.8';
+  }
+  return (MODEL_PRESETS[agent] ?? []).find((preset) => preset && preset.toLowerCase() !== 'default') ?? 'default';
+}
+
+/** Split a stored card model into a readable label plus whether it is the agent
+ * default. A `default` card resolves to the concrete default model and is flagged so
+ * the launcher can render "Default" as a muted annotation, never as the whole label. */
+function modelLabelParts(model: string, agent: AgentKind, settings: ObsidianVibeKanbanSettings): { text: string; isDefault: boolean } {
+  if (!model || model.trim().toLowerCase() === 'default') return { text: resolvedDefaultModel(agent, settings), isDefault: true };
+  return { text: model, isDefault: false };
 }
 
 /** An empty branch means "use the workspace's normal branch". In the compact
@@ -124,6 +143,8 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
    *  Persisted under the plugin's own folder so switching cards never loses the
    *  history (see transcript-store.ts). */
   transcripts!: TranscriptStore;
+  /** Vault-relative directory shared by the UI transcript reader and detached worker. */
+  transcriptDir = '';
   private healedEventTypes = new Set<string>();
   private healBridge: ClaudeBridge | null = null;
   /** Short-TTL cache of the account plan-usage limits (`claude -p "/usage"`), shared
@@ -134,6 +155,7 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     await this.loadSettings();
     this.store = new IssueStore(this.app, this.settings, () => this.saveSettings(), () => this.ensureAgentContextNote());
     const adapter = this.app.vault.adapter;
+    this.transcriptDir = normalizePath(`${this.app.vault.configDir}/plugins/${this.manifest.id}/transcripts`);
     this.transcripts = new TranscriptStore(
       {
         exists: (path) => adapter.exists(path),
@@ -141,7 +163,7 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
         read: (path) => adapter.read(path),
         write: (path, data) => adapter.write(path, data)
       },
-      normalizePath(`${this.app.vault.configDir}/plugins/${this.manifest.id}/transcripts`)
+      this.transcriptDir
     );
 
     this.addSettingTab(new ObsidianVibeKanbanSettingTab(this.app, this));
@@ -306,6 +328,152 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     await this.saveData(this.settings);
   }
 
+  /** Read the durable state of a detached Claude turn, if this card has one. */
+  async getBackgroundRun(session: string): Promise<BackgroundRunState | null> {
+    if (!isSessionId(session)) return null;
+    const path = backgroundRunPath(this.transcriptDir, session);
+    try {
+      const parsed = JSON.parse(await this.app.vault.adapter.read(path)) as unknown;
+      if (!isBackgroundRunState(parsed) || parsed.session !== session) return null;
+      // A launcher failure happens before the worker can replace the initial
+      // `starting` state with its own PID. Do not strand a reopened card forever
+      // behind that stale state.
+      if (parsed.phase === 'starting' && Date.now() - parsed.updated > 15_000) {
+        const failed: BackgroundRunState = {
+          ...parsed,
+          phase: 'error',
+          updated: Date.now(),
+          error: 'The background worker did not start. Check that `node` is available on PATH, then retry the turn.'
+        };
+        await this.app.vault.adapter.write(path, JSON.stringify(failed));
+        return failed;
+      }
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Start a Claude turn in a separate process group. The worker, not Obsidian,
+   * owns the CLI and is the only writer of its transcript while it is active, so a
+   * quit/restart cannot terminate or truncate the turn.
+   */
+  async startBackgroundRun(input: Omit<BackgroundRunJob, 'version' | 'transcriptPath' | 'runtimePath'>): Promise<BackgroundRunState | null> {
+    if (!isSessionId(input.session)) return null;
+    const active = await this.getBackgroundRun(input.session);
+    if (isBackgroundRunActive(active)) return active;
+
+    const adapter = this.app.vault.adapter;
+    const base = (adapter as { getBasePath?: () => string }).getBasePath?.();
+    const pluginDir = normalizePath(`${this.app.vault.configDir}/plugins/${this.manifest.id}`);
+    const workerRelativePath = normalizePath(`${pluginDir}/agent-worker.js`);
+    if (!base || !(await adapter.exists(workerRelativePath))) {
+      new Notice('Vibe Kanban could not find its background agent worker. Rebuild/reload the plugin and try again.');
+      return null;
+    }
+
+    const runsDir = backgroundRunsDir(this.transcriptDir);
+    try { await adapter.mkdir(runsDir); } catch { /* already exists */ }
+    const runtimeRelativePath = backgroundRunPath(this.transcriptDir, input.session);
+    const jobRelativePath = backgroundJobPath(this.transcriptDir, input.session);
+    const absolute = (relative: string): string => `${base}/${relative}`;
+    const initial: BackgroundRunState = {
+      version: 1,
+      session: input.session,
+      issuePath: input.issuePath,
+      phase: 'starting',
+      updated: Date.now()
+    };
+    const job: BackgroundRunJob = {
+      ...input,
+      version: 1,
+      transcriptPath: absolute(normalizePath(`${this.transcriptDir}/${input.session}.json`)),
+      runtimePath: absolute(runtimeRelativePath)
+    };
+
+    // Persist intent before spawning. If Obsidian exits milliseconds later, the
+    // detached child still has a complete, filesystem-backed job to execute.
+    await adapter.write(runtimeRelativePath, JSON.stringify(initial));
+    await adapter.write(jobRelativePath, JSON.stringify(job));
+
+    type BackgroundChild = {
+      pid?: number;
+      on(event: 'error' | 'close', callback: (error: unknown) => void): void;
+      unref(): void;
+    };
+    type BackgroundSpawner = {
+      spawn(command: string, args: string[], options: {
+        cwd?: string;
+        env?: Record<string, string | undefined>;
+        detached: boolean;
+        stdio: 'ignore';
+      }): BackgroundChild;
+    };
+    const nodeRequire = (window as unknown as { require?: (module: string) => unknown }).require;
+    const runtime = globalThis as unknown as { process?: { env?: Record<string, string | undefined> } };
+    if (!nodeRequire) {
+      await adapter.write(runtimeRelativePath, JSON.stringify({ ...initial, phase: 'error', updated: Date.now(), error: 'Node process launching is unavailable in this Obsidian environment.' }));
+      return null;
+    }
+
+    try {
+      const childProcess = nodeRequire('child_process') as BackgroundSpawner;
+      // Obsidian's Electron binary has RunAsNode fused off in current desktop
+      // builds, so use the normal `node` runtime already required by the local
+      // plugin/Claude-Code development setup instead of trying to repurpose the
+      // host app executable. It resolves `node` from Obsidian's own PATH.
+      const env = subscriptionEnv(runtime.process?.env ?? {});
+      const child = childProcess.spawn('node', [absolute(workerRelativePath), absolute(jobRelativePath)], {
+        cwd: input.cwd || base,
+        env,
+        detached: true,
+        stdio: 'ignore'
+      });
+      child.on('error', (error) => {
+        const failed: BackgroundRunState = {
+          ...initial,
+          phase: 'error',
+          updated: Date.now(),
+          error: `Could not launch the background agent: ${String(error)}`
+        };
+        void adapter.write(runtimeRelativePath, JSON.stringify(failed));
+      });
+      child.on('close', () => {
+        void (async () => {
+          const state = await this.getBackgroundRun(input.session);
+          if (state?.phase !== 'starting') return;
+          const failed: BackgroundRunState = {
+            ...state,
+            phase: 'error',
+            updated: Date.now(),
+            error: 'The background worker exited before it started Claude.'
+          };
+          await adapter.write(runtimeRelativePath, JSON.stringify(failed));
+        })();
+      });
+      child.unref();
+      return { ...initial, pid: child.pid };
+    } catch (error) {
+      await adapter.write(runtimeRelativePath, JSON.stringify({ ...initial, phase: 'error', updated: Date.now(), error: `Could not launch the background agent: ${String(error)}` }));
+      return null;
+    }
+  }
+
+  /** Ask the detached worker to stop. Its SIGTERM handler records a stopped transcript phase. */
+  async stopBackgroundRun(session: string): Promise<boolean> {
+    const run = await this.getBackgroundRun(session);
+    if (!isBackgroundRunActive(run) || !run?.pid) return false;
+    const runtime = globalThis as unknown as { process?: { kill?: (pid: number, signal: string | number) => void } };
+    if (!runtime.process?.kill) return false;
+    try {
+      runtime.process.kill(run.pid, 'SIGTERM');
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * Open a card note. Defaults to the user's window preference: same window (the
    * board stays one back-navigation away) unless "open new cards in a new window"
@@ -339,15 +507,9 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
    * bundling any AI. The panel itself is bring-your-own.
    */
   async openAiSession(file: TFile): Promise<void> {
-    const existing = this.app.workspace.getLeavesOfType(VIBE_KANBAN_AI_VIEW_TYPE);
-    const leaf: WorkspaceLeaf | null = existing[0] ?? this.app.workspace.getRightLeaf(false);
-    if (!leaf) {
-      new Notice('Could not open the Vibe Kanban AI side panel.');
-      return;
-    }
-    await leaf.setViewState({ type: VIBE_KANBAN_AI_VIEW_TYPE, active: true, state: { path: file.path } });
-    if (leaf.view instanceof VibeKanbanAiView) await leaf.view.showIssue(file);
-    await this.app.workspace.revealLeaf(leaf);
+    // The original summary dock is retained only so old workspace layouts load.
+    // All interaction now converges in the tabbed right-side agent panel.
+    await this.openAgentChat(file);
   }
 
   /**
@@ -362,9 +524,17 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     return null;
   }
 
+  /** Reuse a legacy AI-dock leaf during the migration instead of opening a second
+   * right-sidebar pane. The next setViewState swaps it to the unified agent view. */
+  private agentLeaf(): WorkspaceLeaf | null {
+    const agent = this.app.workspace.getLeavesOfType(VIBE_KANBAN_AGENT_VIEW_TYPE)[0];
+    if (agent) return agent;
+    const legacy = this.app.workspace.getLeavesOfType(VIBE_KANBAN_AI_VIEW_TYPE)[0];
+    return legacy ?? this.app.workspace.getRightLeaf(false);
+  }
+
   async openAgentChat(file: TFile, autoStart = false): Promise<void> {
-    const existing = this.app.workspace.getLeavesOfType(VIBE_KANBAN_AGENT_VIEW_TYPE);
-    const leaf: WorkspaceLeaf | null = existing[0] ?? this.app.workspace.getRightLeaf(false);
+    const leaf = this.agentLeaf();
     if (!leaf) {
       new Notice('Could not open the Vibe Kanban agent panel.');
       return;
@@ -402,7 +572,7 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     // note so a session started inside a project folder auto-assigns that project.
     const contextPath = active?.path ?? '';
     const existing = this.app.workspace.getLeavesOfType(VIBE_KANBAN_AGENT_VIEW_TYPE);
-    const leaf: WorkspaceLeaf | null = existing[0] ?? this.app.workspace.getRightLeaf(false);
+    const leaf = this.agentLeaf();
     if (!leaf) {
       new Notice('Could not open the Vibe Kanban agent console.');
       return;
@@ -421,7 +591,7 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
   async openNewSessionComposer(): Promise<void> {
     const contextPath = this.app.workspace.getActiveFile()?.path ?? '';
     const existing = this.app.workspace.getLeavesOfType(VIBE_KANBAN_AGENT_VIEW_TYPE);
-    const leaf: WorkspaceLeaf | null = existing[0] ?? this.app.workspace.getRightLeaf(false);
+    const leaf = this.agentLeaf();
     if (!leaf) {
       new Notice('Could not open the Vibe Kanban agent console.');
       return;
@@ -647,6 +817,9 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
   async createIssue(input: NewIssueInput): Promise<TFile> {
     const file = await this.store.create(input);
     await this.openIssue(file);
+    // A freshly made card has no embedded launcher anymore. Its session surface is
+    // the right dock, where the user can start one agent or add several tabbed ones.
+    await this.openAgentChat(file);
     return file;
   }
 
@@ -899,35 +1072,6 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
       button.toggleClass('is-active', shown);
     });
     el.prepend(card);
-    // The session launcher lives at the BOTTOM of the note (Zach: "at the bottom of
-    // this page … a button that allows me to launch or resume my ai agent"). The
-    // frontmatter section is detached while the post-processor runs, so defer the
-    // append until the body sections are in the sizer, then place it last (once).
-    this.appendReadingLauncher(el, file);
-  }
-
-  /**
-   * Append the session launcher after the note body in Reading view (deduped).
-   * Reading-view sections are rendered on a DETACHED subtree and attached later, so
-   * `closest()` is null at post-processor time — retry across a few frames until the
-   * reading pane's sizer is connected, then place the launcher as its last child.
-   */
-  private appendReadingLauncher(frontmatterEl: HTMLElement, file: TFile): void {
-    let tries = 0;
-    const place = (): void => {
-      const view = frontmatterEl.closest('.markdown-reading-view');
-      const sizer = (view?.querySelector('.markdown-preview-sizer')
-        ?? frontmatterEl.closest('.markdown-preview-sizer')) as HTMLElement | null;
-      if (!sizer || !sizer.isConnected) {
-        if (tries++ < 20) requestAnimationFrame(place);
-        return;
-      }
-      const frontmatter = this.app.metadataCache.getFileCache(file)?.frontmatter as Record<string, unknown> | undefined;
-      if (asString(frontmatter?.[ISSUE_PROPERTIES.marker]).toLowerCase() !== ISSUE_MARKER) return;
-      sizer.querySelector(':scope > .ovk-launch-block')?.remove();
-      sizer.appendChild(this.buildLauncherBlock(file, frontmatter));
-    };
-    requestAnimationFrame(place);
   }
 
   /**
@@ -963,6 +1107,10 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     setIcon(sourceButton.createSpan({ cls: 'ovk-render-chip-icon' }), 'code');
     sourceButton.createSpan({ text: 'View source' });
     sourceButton.onclick = () => void this.openInSource(file);
+    const agentButton = actions.createEl('button', { cls: 'ovk-render-chip-button', attr: { type: 'button', title: 'Open the card-aware agent panel' } });
+    setIcon(agentButton.createSpan({ cls: 'ovk-render-chip-icon' }), 'bot');
+    agentButton.createSpan({ text: 'Agent' });
+    agentButton.onclick = () => void this.openAgentChat(file);
 
     // — pills: the properties that actually matter, re-rendered clearly —
     const pills = card.createDiv({ cls: 'ovk-render-pills' });
@@ -986,9 +1134,12 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
       workspacePill.createSpan({ text: workspace });
     }
 
+    // Resolve `default` to the concrete model here too, so the summary chip reads the
+    // model that will run (e.g. "Claude Code · Opus 4.8 · high"), never a bare "default".
+    const chipAgent = (asString(frontmatter?.[ISSUE_PROPERTIES.agent], 'claude-code') || 'claude-code') as AgentKind;
     const agentBits = [
-      agentLabel(asString(frontmatter?.[ISSUE_PROPERTIES.agent], 'claude-code')),
-      asString(frontmatter?.[ISSUE_PROPERTIES.model]),
+      agentLabel(chipAgent),
+      modelLabelParts(asString(frontmatter?.[ISSUE_PROPERTIES.model], 'default'), chipAgent, this.settings).text,
       asString(frontmatter?.[ISSUE_PROPERTIES.effort])
     ].filter(Boolean).join(' · ');
     const agentPill = pills.createDiv({ cls: 'ovk-render-pill' });
@@ -1163,6 +1314,18 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     if (span) span.setText(text);
   }
 
+  /** Append a muted annotation after a launch word (e.g. model "Default"), so the
+   * word's primary text stays the readable value and the tag reads as secondary. */
+  private setWordNote(word: HTMLElement, text: string): void {
+    let note = word.querySelector<HTMLElement>('.ovk-launch-word-note');
+    if (!note) note = word.createSpan({ cls: 'ovk-launch-word-note' });
+    note.setText(text);
+  }
+
+  private clearWordNote(word: HTMLElement): void {
+    word.querySelector<HTMLElement>('.ovk-launch-word-note')?.remove();
+  }
+
   /** Provider word → a compact picker, styled as part of the launcher rather
    * than as Obsidian's generic context menu. */
   private renderProviderWord(
@@ -1189,34 +1352,46 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     };
   }
 
-  /** Model word → an in-context Claude-Code-style model picker. Its label changes
-   * optimistically before the metadata cache redraws the card, so Reading view,
-   * Live Preview, and a still-open popover can never leave a stale model word. */
+  /** Model word → an in-context Claude-Code-style model picker. The word reads as the
+   * concrete model that will run (never the bare "default"): a `default` card shows the
+   * resolved model with a muted "Default" annotation, so you can read from the outside
+   * which model is in use. The label changes optimistically before the metadata cache
+   * redraws the card, so Reading view, Live Preview, and a still-open popover can never
+   * leave a stale model word. */
   private renderModelWord(parent: HTMLElement, file: TFile, frontmatter: Record<string, unknown> | undefined, agent: AgentKind): void {
     const model = asString(frontmatter?.[ISSUE_PROPERTIES.model], 'default') || 'default';
-    const label = modelDisplay(model);
-    const word = this.launchWord(parent, label, 'Model — click to switch', model === 'default' ? 'is-muted' : '');
+    const parts = modelLabelParts(model, agent, this.settings);
+    const word = this.launchWord(parent, parts.text, 'Model — click to switch');
+    if (parts.isDefault) this.setWordNote(word, 'Default');
     word.onclick = () => {
       const panel = this.floatingPanel(word, 'ovk-launch-pop ovk-launch-picker');
       panel.el.createDiv({ cls: 'ovk-launch-picker-title', text: 'Models' });
-      const presets = [...(MODEL_PRESETS[agent] ?? ['default'])]; // copy — never mutate the const
-      if (!presets.includes(model)) presets.unshift(model); // keep a stored custom value visible and selectable
+      const isDefault = !model || model.trim().toLowerCase() === 'default';
+      const resolvedDefault = resolvedDefaultModel(agent, this.settings);
+
+      // "Default" annotation row — Claude Code's own layout: the model the default
+      // resolves to, tagged "· Default". Picking it stores the `default` sentinel so
+      // the card keeps following the configured default rather than pinning a model.
+      const defaultRow = this.launchPickerOption(panel.el, resolvedDefault, isDefault, undefined, '· Default');
+      defaultRow.onclick = () => {
+        panel.close();
+        this.commitLauncherLabel(file, word, parts.text, resolvedDefault, () => this.store.update(file, { model: 'default' }));
+        this.setWordNote(word, 'Default');
+      };
+      panel.el.createDiv({ cls: 'ovk-launch-picker-separator' });
+
+      // Concrete models. A stored value that isn't a listed preset (a legacy custom
+      // model) is surfaced at the top so it stays visible and selectable.
+      const presets = [...(MODEL_PRESETS[agent] ?? [])];
+      if (!isDefault && !presets.includes(parts.text)) presets.unshift(parts.text);
       for (const preset of presets) {
-        const option = this.launchPickerOption(panel.el, modelDisplay(preset), preset === model);
+        const option = this.launchPickerOption(panel.el, preset, !isDefault && preset === parts.text);
         option.onclick = () => {
           panel.close();
-          this.commitLauncherLabel(file, word, label, modelDisplay(preset), () => this.store.update(file, { model: preset }));
+          this.commitLauncherLabel(file, word, parts.text, preset, () => this.store.update(file, { model: preset }));
+          this.clearWordNote(word);
         };
       }
-      panel.el.createDiv({ cls: 'ovk-launch-picker-separator' });
-      const custom = this.launchPickerOption(panel.el, 'Custom model…', false, 'pencil');
-      custom.onclick = () => {
-        panel.close();
-        this.inlineEdit(word, model === 'default' ? '' : model, 'model name', (value) => {
-          const next = value.trim() || 'default';
-          this.commitLauncherLabel(file, word, label, modelDisplay(next), () => this.store.update(file, { model: next }));
-        });
-      };
     };
   }
 
@@ -1264,6 +1439,11 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     const branch = asString(frontmatter?.[ISSUE_PROPERTIES.branch]);
     const label = branchDisplay(branch);
     const word = this.launchWord(parent, label, 'Git branch — click to edit (empty = Main)', branch ? 'ovk-launch-branch-word' : 'is-muted ovk-launch-branch-word');
+    // A git-branch glyph in front of the word makes it read unmistakably as the branch
+    // (Claude Code shows the same icon before the branch name), not a bare label.
+    const icon = word.createSpan({ cls: 'ovk-launch-word-icon ovk-launch-branch-icon' });
+    setIcon(icon, 'git-branch');
+    word.insertBefore(icon, word.firstChild);
     word.onclick = () => this.inlineEdit(word, branch, 'branch name', (value) => {
       const next = value.trim();
       this.commitLauncherLabel(file, word, label, branchDisplay(next), () => this.store.update(file, { branch: next }));
@@ -1272,13 +1452,15 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
 
   /** One row in a launcher's compact picker. The checked state is explicit so the
    * selected model/agent is legible in the menu as well as in the launcher word. */
-  private launchPickerOption(parent: HTMLElement, text: string, selected: boolean, icon?: string): HTMLButtonElement {
+  private launchPickerOption(parent: HTMLElement, text: string, selected: boolean, icon?: string, note?: string): HTMLButtonElement {
     const option = parent.createEl('button', {
       cls: selected ? 'ovk-launch-picker-option is-selected' : 'ovk-launch-picker-option',
       attr: { type: 'button', role: 'menuitemradio', 'aria-checked': String(selected) }
     });
     if (icon) setIcon(option.createSpan({ cls: 'ovk-launch-picker-option-icon' }), icon);
-    option.createSpan({ cls: 'ovk-launch-picker-option-text', text });
+    const label = option.createSpan({ cls: 'ovk-launch-picker-option-text' });
+    label.createSpan({ cls: 'ovk-launch-picker-option-name', text });
+    if (note) label.createSpan({ cls: 'ovk-launch-picker-option-note', text: note });
     if (selected) setIcon(option.createSpan({ cls: 'ovk-launch-picker-option-check' }), 'check');
     return option;
   }

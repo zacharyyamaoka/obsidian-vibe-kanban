@@ -86,6 +86,29 @@ test('hasAgentContext detects the marker in a note', () => {
   assert.equal(core.hasAgentContext(core.hiddenAgentContext('X.md')), true);
 });
 
+test('agentContextCommentRange spans exactly the injected %%…%% pointer', () => {
+  const note = core.insertAgentContextIntoNote('---\nvibe-kanban: issue\n---\n\nReal body\n', 'X.md');
+  const range = core.agentContextCommentRange(note);
+  assert.ok(range, 'a note with the pointer should yield a range');
+  // The range starts at the opening %% and ends just past the closing %%.
+  assert.equal(note.slice(range.from, range.from + 2), '%%');
+  assert.equal(note.slice(range.to - 2, range.to), '%%');
+  assert.ok(note.slice(range.from, range.to).includes(core.AGENT_CONTEXT_MARKER));
+  // The human's real body sits outside the hidden range.
+  assert.ok(note.indexOf('Real body') >= range.to);
+});
+
+test('agentContextCommentRange ignores an unrelated %% comment and returns null when absent', () => {
+  assert.equal(core.agentContextCommentRange('no comments here'), null);
+  // A plain user comment without the marker is not the pointer.
+  assert.equal(core.agentContextCommentRange('%% just a note to self %%\n\nBody'), null);
+  // With both, it targets only the marked block.
+  const mixed = '%% my own note %%\n\n' + core.hiddenAgentContext('X.md') + '\n\nBody';
+  const range = core.agentContextCommentRange(mixed);
+  assert.ok(range && mixed.slice(range.from, range.to).includes(core.AGENT_CONTEXT_MARKER));
+  assert.ok(!mixed.slice(range.from, range.to).includes('my own note'));
+});
+
 test('splitFrontmatter separates a leading YAML block from the body', () => {
   const note = '---\nvibe-kanban: issue\n---\n\nBody line';
   assert.deepEqual(core.splitFrontmatter(note), { frontmatter: '---\nvibe-kanban: issue\n---\n', body: '\nBody line' });

@@ -1108,6 +1108,13 @@
   color: var(--text-muted);
 }
 
+/* Muted annotation after a word's primary text (e.g. model "Default"): the readable
+   model name stays primary, the tag reads as secondary. */
+.ovk-launch-word-note {
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+}
+
 .ovk-launch-word-icon {
   display: inline-flex;
   color: var(--ovk-muted);
@@ -1350,6 +1357,19 @@
 .ovk-launch-picker-option-text {
   min-width: 0;
   flex: 1;
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+}
+
+.ovk-launch-picker-option-name {
+  min-width: 0;
+}
+
+/* "· Default" tag on the picker's default row — muted, secondary to the model name. */
+.ovk-launch-picker-option-note {
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
 }
 
 .ovk-launch-picker-option-icon,
@@ -1901,9 +1921,8 @@
 .ovk-agent-header {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 7px;
   padding: 12px 14px;
-  border-bottom: 1px solid var(--ovk-border);
 }
 
 .ovk-agent-identity { display: flex; flex-direction: column; gap: 1px; }
@@ -1920,10 +1939,105 @@
   font-size: calc(var(--font-ui-smaller) - 1px);
 }
 
-.ovk-agent-controls { display: flex; align-items: center; gap: 12px; }
+.ovk-agent-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.ovk-agent-provider-select,
+.ovk-agent-model,
+.ovk-agent-effort select {
+  min-height: 25px;
+  border: 1px solid var(--ovk-border);
+  border-radius: 5px;
+  background: var(--background-primary);
+  color: var(--text-normal);
+  font-size: calc(var(--font-ui-smaller) - 1px);
+}
+.ovk-agent-provider-select { max-width: 74px; padding: 0 3px; }
+.ovk-agent-model { width: 92px; padding: 0 6px; }
 .ovk-agent-effort { display: inline-flex; align-items: center; gap: 6px; color: var(--ovk-muted); font-size: var(--font-ui-smaller); }
 .ovk-agent-effort select { min-height: 24px; padding: 0 6px; font-size: var(--font-ui-smaller); }
 .ovk-agent-status { margin-left: auto; color: var(--ovk-muted); font-size: var(--font-ui-smaller); font-variant-numeric: tabular-nums; }
+
+/* Card-scoped agent tabs: familiar Cursor geometry, but neutral Obsidian chrome.
+   The + and history doors belong to the current card's session registry. */
+.ovk-agent-tabs {
+  display: flex;
+  align-items: stretch;
+  min-height: 37px;
+  border-top: 1px solid var(--ovk-border);
+  border-bottom: 1px solid var(--ovk-border);
+  background: var(--background-secondary);
+}
+.ovk-agent-tab-list {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+.ovk-agent-tab-list::-webkit-scrollbar { display: none; }
+.ovk-agent-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 160px;
+  padding: 0 10px;
+  border: 0;
+  border-right: 1px solid var(--ovk-border);
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  cursor: var(--cursor);
+}
+.ovk-agent-tab:hover { background: var(--background-modifier-hover); color: var(--text-normal); }
+.ovk-agent-tab.is-active {
+  color: var(--text-normal);
+  background: var(--background-primary);
+  font-weight: 600;
+}
+.ovk-agent-tab.is-active::after {
+  content: '';
+  position: absolute;
+  right: 8px;
+  bottom: -1px;
+  left: 8px;
+  height: 2px;
+  background: var(--interactive-accent);
+}
+.ovk-agent-tab-icon { display: inline-flex; flex: none; color: var(--ovk-muted); }
+.ovk-agent-tab-icon svg { width: 14px; height: 14px; }
+.ovk-agent-tab-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ovk-agent-tab-live {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--color-green, #52b788);
+  box-shadow: 0 0 0 0 color-mix(in srgb, var(--color-green, #52b788) 55%, transparent);
+  animation: ovk-pulse 1.4s ease-out infinite;
+}
+.ovk-agent-tab-controls {
+  display: flex;
+  flex: none;
+  align-items: stretch;
+  border-left: 1px solid var(--ovk-border);
+}
+.ovk-agent-tab-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 37px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: var(--cursor);
+}
+.ovk-agent-tab-action:hover { background: var(--background-modifier-hover); color: var(--text-normal); }
+.ovk-agent-tab-action svg { width: 16px; height: 16px; }
 
 .ovk-agent-timeline {
   flex: 1 1 auto;
@@ -1934,6 +2048,22 @@
   flex-direction: column;
   gap: 14px;
 }
+.ovk-agent-timeline.is-fresh {
+  flex: 0 0 auto;
+  overflow: visible;
+  padding: 18px 16px 4px;
+}
+.ovk-agent-fresh {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 2px 2px 8px;
+  color: var(--ovk-muted);
+}
+.ovk-agent-fresh-icon { display: inline-flex; color: var(--interactive-accent); }
+.ovk-agent-fresh-icon svg { width: 18px; height: 18px; }
+.ovk-agent-fresh-title { color: var(--text-normal); font-weight: 600; }
+.ovk-agent-fresh-copy { max-width: 310px; font-size: var(--font-ui-smaller); line-height: 1.45; }
 /* The timeline scrolls; its entries keep their natural height. Without this, any
    entry with `overflow: hidden` (e.g. the tool rows, whose auto min-size is then
    0) gets crushed to a sliver by flex-shrink once the content overflows. */
@@ -2129,6 +2259,16 @@
   flex-direction: column;
   gap: 7px;
 }
+.ovk-agent-composer.is-fresh {
+  margin: 0 14px 14px;
+  padding: 10px;
+  border: 1px solid var(--ovk-border);
+  border-radius: 8px;
+  background: var(--background-primary);
+}
+.ovk-agent-composer.is-fresh .ovk-ctx-bar { order: 2; }
+.ovk-agent-composer.is-fresh .ovk-agent-input { order: 1; min-height: 76px; border: 0; padding: 3px 0; }
+.ovk-agent-composer.is-fresh .ovk-agent-composer-row { order: 3; padding-top: 7px; border-top: 1px solid var(--ovk-border); }
 .ovk-agent-input {
   width: 100%;
   resize: vertical;
