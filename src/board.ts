@@ -1,5 +1,6 @@
 import { MarkdownRenderChild, Notice, TFile, setIcon } from 'obsidian';
 import { columnsFor, filterIssues, issueOrderComparator, normalizeListInput, stripWikiSyntax } from './core';
+import { CardDragManager } from './drag';
 import { NewIssueModal, NotePickerModal } from './modals';
 import type ObsidianVibeKanbanPlugin from './main';
 import { hasRunningAgentSession } from './session-registry';
@@ -58,6 +59,7 @@ export class BoardController extends MarkdownRenderChild {
   private priorityFilter: IssuePriority | 'all' = 'all';
   private selectedPath = '';
   private dragged: IssueData | null = null;
+  private readonly drag = new CardDragManager();
   private refreshTimer: number | null = null;
   private renderVersion = 0;
 
@@ -200,10 +202,17 @@ export class BoardController extends MarkdownRenderChild {
       heading.createSpan({ text: definition.label });
       columnHeader.createSpan({ cls: 'ovk-count', text: String(issues.length) });
       const cards = column.createDiv({ cls: 'ovk-cards' });
-      cards.ondragover = (event) => event.preventDefault();
-      cards.ondrop = (event) => {
+      column.ondragover = (event) => {
+        if (this.dragged) this.drag.over(column, cards, event);
+      };
+      column.ondrop = (event) => {
+        if (!this.dragged) return;
         event.preventDefault();
-        if (this.dragged) void this.moveIssue(this.dragged, status, allIssues);
+        const issue = this.dragged;
+        const index = this.drag.indexIn(cards);
+        this.dragged = null;
+        this.drag.clear(this.root);
+        void this.moveIssue(issue, status, allIssues, index);
       };
 
       if (!issues.length) {
@@ -225,11 +234,11 @@ export class BoardController extends MarkdownRenderChild {
       this.dragged = issue;
       event.dataTransfer?.setData('text/plain', issue.path);
       if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move';
-      card.addClass('is-dragging');
+      this.drag.begin(this.root, card);
     };
     card.ondragend = () => {
       this.dragged = null;
-      card.removeClass('is-dragging');
+      this.drag.clear(this.root);
     };
     card.onclick = () => {
       this.selectedPath = issue.path;
@@ -449,7 +458,7 @@ export class BoardController extends MarkdownRenderChild {
     }
   }
 
-  private async moveIssue(issue: IssueData, status: IssueStatus, allIssues: IssueData[]): Promise<void> {
+  private async moveIssue(issue: IssueData, status: IssueStatus, allIssues: IssueData[], index = Number.MAX_SAFE_INTEGER): Promise<void> {
     const file = this.plugin.app.vault.getAbstractFileByPath(issue.path);
     if (!(file instanceof TFile)) return;
     try {
@@ -457,7 +466,8 @@ export class BoardController extends MarkdownRenderChild {
         .filter((candidate) => candidate.status === status && candidate.path !== issue.path)
         .sort(issueOrderComparator)
         .map((candidate) => candidate.path);
-      orderedPaths.push(issue.path);
+      const insertAt = Math.min(Math.max(index, 0), orderedPaths.length);
+      orderedPaths.splice(insertAt, 0, issue.path);
       await this.plugin.store.move(file, status, orderedPaths);
       this.scheduleRender(0);
     } catch (error) {

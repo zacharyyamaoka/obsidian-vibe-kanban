@@ -34,7 +34,7 @@ export class ObsidianVibeKanbanSettingTab extends PluginSettingTab {
     containerEl.empty();
     containerEl.createEl('h2', { text: 'Obsidian Vibe Kanban' });
     containerEl.createEl('p', {
-      text: 'Cards are Markdown notes. These defaults are applied only when a new issue is created.'
+      text: 'Cards are Markdown notes. The agent / model / effort defaults below are applied to every new card and pre-fill the "New session" composer. They are also remembered automatically: changing a card\'s provider, model, or effort — or starting a session — updates them here to that last selection, so the next session loads with your last set.'
     });
 
     new Setting(containerEl)
@@ -100,11 +100,12 @@ export class ObsidianVibeKanbanSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('Default effort')
-      .setDesc('A human-readable planning budget stored alongside the issue.')
+      .setDesc('The reasoning budget recorded on new cards. The launcher clamps it into whatever levels the card\'s provider CLI accepts (Claude: Low…Max; Codex adds Ultra).')
       .addDropdown((dropdown) => dropdown
         .addOption('low', 'Low')
         .addOption('medium', 'Medium')
         .addOption('high', 'High')
+        .addOption('xhigh', 'Xhigh')
         .addOption('max', 'Max')
         .setValue(this.plugin.settings.defaultEffort)
         .onChange(async (value) => {
@@ -150,6 +151,8 @@ export class ObsidianVibeKanbanSettingTab extends PluginSettingTab {
       .addToggle((toggle) => toggle.setValue(this.plugin.settings.renderedCardView).onChange(async (value) => {
         this.plugin.settings.renderedCardView = value;
         await this.plugin.saveSettings();
+        // Restore/hide native properties immediately to match the new setting.
+        this.plugin.syncIssueViewMarkers();
       }));
 
     new Setting(containerEl)

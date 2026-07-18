@@ -5,7 +5,7 @@ import path from 'node:path';
 const root = path.resolve(import.meta.dirname, '..');
 const outdir = path.join(root, '.test-dist');
 await fs.mkdir(outdir, { recursive: true });
-await Promise.all(['core', 'board-template', 'agent-session', 'session-registry', 'agent-bridge', 'agent-background', 'agent-worker', 'agent-format', 'projects', 'transcript-store'].map((entry) => esbuild.build({
+await Promise.all(['core', 'board-template', 'agent-session', 'session-registry', 'agent-bridge', 'codex-bridge', 'agent-background', 'agent-composer', 'agent-worker', 'agent-format', 'projects', 'transcript-store'].map((entry) => esbuild.build({
   entryPoints: [path.join(root, `src/${entry}.ts`)],
   bundle: true,
   format: 'cjs',

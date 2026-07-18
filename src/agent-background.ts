@@ -47,7 +47,32 @@ export interface BackgroundRunJob {
   hasHistory: boolean;
   transcriptPath: string;
   runtimePath: string;
+  /** Durable FIFO for follow-ups typed while this detached turn is running. */
+  queuePath: string;
   permissionMode: 'bypass' | 'supervised';
+}
+
+/** One user follow-up waiting behind the current detached Claude turn. */
+export interface BackgroundQueuedMessage {
+  /** What the human sees in the transcript once the worker begins this turn. */
+  userText: string;
+  /** Full prompt, including any newly attached card context. */
+  prompt: string;
+  effort: string;
+  queuedAt: number;
+}
+
+/**
+ * Kept separately from the worker-owned run state so a UI write cannot be
+ * overwritten by the worker's frequent runtime snapshots. The worker atomically
+ * claims this file between turns, then drains the messages in order.
+ */
+export interface BackgroundFollowUpQueue {
+  version: 1;
+  session: string;
+  issuePath: string;
+  messages: BackgroundQueuedMessage[];
+  updated: number;
 }
 
 function trimTrailingSlash(path: string): string {
@@ -66,6 +91,10 @@ export function backgroundJobPath(transcriptDir: string, session: string): strin
   return `${backgroundRunsDir(transcriptDir)}/${session}.job.json`;
 }
 
+export function backgroundQueuePath(transcriptDir: string, session: string): string {
+  return `${backgroundRunsDir(transcriptDir)}/${session}.queue.json`;
+}
+
 /** A turn can be reattached while it is being spawned or actively streaming. */
 export function isBackgroundRunActive(run: BackgroundRunState | null | undefined): boolean {
   return run?.phase === 'starting' || run?.phase === 'running';
@@ -79,4 +108,20 @@ export function isBackgroundRunState(value: unknown): value is BackgroundRunStat
     && typeof run.issuePath === 'string'
     && typeof run.updated === 'number'
     && ['starting', 'running', 'done', 'error', 'stopped'].includes(String(run.phase));
+}
+
+export function isBackgroundFollowUpQueue(value: unknown): value is BackgroundFollowUpQueue {
+  if (!value || typeof value !== 'object') return false;
+  const queue = value as Partial<BackgroundFollowUpQueue>;
+  return queue.version === 1
+    && typeof queue.session === 'string'
+    && typeof queue.issuePath === 'string'
+    && typeof queue.updated === 'number'
+    && Array.isArray(queue.messages)
+    && queue.messages.every((message) => !!message
+      && typeof message === 'object'
+      && typeof (message as Partial<BackgroundQueuedMessage>).userText === 'string'
+      && typeof (message as Partial<BackgroundQueuedMessage>).prompt === 'string'
+      && typeof (message as Partial<BackgroundQueuedMessage>).effort === 'string'
+      && typeof (message as Partial<BackgroundQueuedMessage>).queuedAt === 'number');
 }

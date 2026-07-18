@@ -351,6 +351,15 @@
   border: 1px solid var(--ovk-border);
   border-radius: var(--ovk-radius);
   background: color-mix(in srgb, var(--background-primary) 92%, var(--background-secondary));
+  transition: border-color 120ms ease, background-color 120ms ease, box-shadow 120ms ease;
+}
+
+/* While a card is in the air, the column the cursor is over lights up so it is
+   unmistakable that releasing will drop the card *here*. Calm accent, not a flash. */
+.ovk-column.is-drop-target {
+  border-color: color-mix(in srgb, var(--interactive-accent) 60%, var(--ovk-border));
+  background: color-mix(in srgb, var(--interactive-accent) 7%, var(--background-primary));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--interactive-accent) 30%, transparent);
 }
 
 .ovk-column-header {
@@ -440,6 +449,24 @@
   border-radius: 7px;
   color: var(--ovk-faint);
   font-size: var(--font-ui-smaller);
+  transition: border-color 120ms ease, color 120ms ease;
+}
+
+.ovk-column.is-drop-target .ovk-empty-column {
+  border-color: color-mix(in srgb, var(--interactive-accent) 45%, var(--ovk-border));
+  color: color-mix(in srgb, var(--interactive-accent) 70%, var(--ovk-faint));
+}
+
+/* The live insertion line: where in the column the card will land. It opens a
+   real gap between cards (own height + margins) so the drop point reads at a
+   glance, the way Vibe Kanban shifts cards apart. One accent, thin, calm. */
+.ovk-drop-indicator {
+  height: 2px;
+  margin: 3px 2px;
+  border-radius: 999px;
+  background: var(--interactive-accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--interactive-accent) 22%, transparent);
+  pointer-events: none;
 }
 
 .ovk-card {
@@ -451,6 +478,7 @@
   background: var(--background-primary);
   box-shadow: 0 1px 1px rgb(0 0 0 / 2%);
   cursor: var(--cursor);
+  transition: border-color 120ms ease, box-shadow 120ms ease, opacity 120ms ease;
 }
 
 .ovk-card:hover,
@@ -466,8 +494,19 @@
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--interactive-accent) 40%, transparent);
 }
 
+/* The picked-up card fades to a dashed ghost in place, so its origin stays
+   readable while the crisp drag image follows the cursor. */
 .ovk-card.is-dragging {
-  opacity: 0.42;
+  opacity: 0.4;
+  border-style: dashed;
+  box-shadow: none;
+}
+
+/* Steer the cursor and stop text selection anywhere on the board mid-drag. */
+.ovk-root.ovk-dragging-active,
+.ovk-bases-root.ovk-dragging-active {
+  cursor: grabbing;
+  user-select: none;
 }
 
 .ovk-card-top,
@@ -813,6 +852,30 @@
 }
 
 /* ── Rendered "pretty mode" card (Reading view) ───────────────────────────── */
+/* FLASH GUARD (the "properties render for a split second, then the card renders on
+   top" glitch). The steady-state rules below only hide the native Properties widget
+   once the plugin has injected its card marker — which lands a frame or more AFTER
+   Obsidian has already painted the properties, so they flash. `syncIssueViewMarkers`
+   flags the leaf's stable `.view-content` with `.ovk-issue-view` on the workspace's
+   own file/leaf/layout events (far earlier than the card), and these rules hide the
+   native properties off that early class. The `:not(:has(.ovk-card-render))` clause
+   makes this the PRE-card guard: the instant the card mounts, these stop matching and
+   the toggle-aware steady-state rules below take over — one continuous hide, no gap. */
+.ovk-issue-view
+  .markdown-reading-view
+  .markdown-preview-view:not(:has(.ovk-card-render))
+  .mod-header .metadata-container {
+  display: none;
+}
+/* Same guard for Live Preview — scoped to `.is-live-preview` so Source mode (which
+   never renders a card) still shows its raw properties/YAML. */
+.ovk-issue-view
+  .markdown-source-view.mod-cm6.is-live-preview
+  .cm-editor:not(:has(.ovk-card-render))
+  .cm-sizer > .metadata-container {
+  display: none;
+}
+
 /* The native Properties widget renders in the note header (.mod-header), not in
    the .mod-frontmatter block the card attaches to. So hide the header widget for
    any reading pane that contains an issue card — unless the "Properties" toggle
@@ -2422,6 +2485,20 @@
   cursor: var(--cursor);
 }
 .ovk-agent-send:hover { background: var(--interactive-accent-hover); }
+.ovk-agent-send.is-icon {
+  display: inline-grid;
+  place-items: center;
+  width: 30px;
+  min-width: 30px;
+  padding: 0;
+}
+.ovk-agent-send.is-icon svg { width: 14px; height: 14px; }
+.ovk-agent-send.is-interrupt {
+  border-color: var(--ovk-border);
+  color: var(--text-normal);
+  background: var(--background-secondary);
+}
+.ovk-agent-send.is-interrupt:hover { background: var(--background-modifier-hover); }
 
 /* context toolbar — pinned note chips + add-context doors (Cursor / copilot) */
 .ovk-ctx-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }

@@ -35,6 +35,22 @@ const KNOWN_EVENT_TYPES = new Set(['system', 'stream_event', 'assistant', 'user'
 
 export type Emit = (event: BridgeEvent) => void;
 
+/**
+ * The one verb both provider bridges answer to. The panel and the detached worker
+ * drive a session through this surface without caring whether Claude Code's
+ * stream-json protocol or Codex's App Server JSON-RPC is underneath. `sendPrompt`
+ * is fire-and-observe: it may start work asynchronously but never rejects — every
+ * outcome (running / done / error) arrives as an emitted `BridgeEvent`.
+ */
+export interface AgentBridge {
+  sessionId: string;
+  active: boolean;
+  sendPrompt(prompt: string, effort: string): void;
+  approve(requestId: string, decision: 'accept' | 'acceptForSession' | 'decline'): void;
+  interrupt(): void;
+  close(): void;
+}
+
 export interface ChildStream {
   on(event: 'data', listener: (chunk: { toString(): string }) => void): void;
 }
@@ -163,7 +179,7 @@ function uid(prefix: string): string {
   return `${prefix}:${counter}`;
 }
 
-export class ClaudeBridge {
+export class ClaudeBridge implements AgentBridge {
   sessionId: string;
   active = false;
   private proc: ChildProcessLike | null = null;

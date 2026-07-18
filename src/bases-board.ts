@@ -10,6 +10,7 @@ import {
 } from 'obsidian';
 import { agentLabel, setAgentContextProperty, stripWikiSyntax } from './core';
 import { folderFromInFolderFilter } from './board-template';
+import { CardDragManager } from './drag';
 import type ObsidianVibeKanbanPlugin from './main';
 import { hasRunningAgentSession } from './session-registry';
 import {
@@ -92,6 +93,7 @@ export class VibeKanbanBasesView extends BasesView {
 
   private readonly root: HTMLElement;
   private dragged: BoardEntry | null = null;
+  private readonly drag = new CardDragManager();
   private selectedPath: string | null = null;
   private renderVersion = 0;
   private resizeObserver: ResizeObserver | null = null;
@@ -272,10 +274,17 @@ export class VibeKanbanBasesView extends BasesView {
     addButton.disabled = !notePropertyName(statusProperty);
 
     const cards = columnEl.createDiv({ cls: 'ovk-cards' });
-    cards.ondragover = (event) => event.preventDefault();
-    cards.ondrop = (event) => {
+    columnEl.ondragover = (event) => {
+      if (this.dragged) this.drag.over(columnEl, cards, event);
+    };
+    columnEl.ondrop = (event) => {
+      if (!this.dragged) return;
       event.preventDefault();
-      if (this.dragged) void this.moveIssue(this.dragged, column.value, entries, statusProperty, orderProperty);
+      const dragged = this.dragged;
+      const index = this.drag.indexIn(cards);
+      this.dragged = null;
+      this.drag.clear(this.root);
+      void this.moveIssue(dragged, column.value, entries, statusProperty, orderProperty, index);
     };
     if (!cardsForColumn.length) cards.createDiv({ cls: 'ovk-empty-column', text: 'Drop a note here' });
     for (const boardEntry of cardsForColumn) this.renderCard(cards, boardEntry);
@@ -294,11 +303,11 @@ export class VibeKanbanBasesView extends BasesView {
       this.dragged = boardEntry;
       event.dataTransfer?.setData('text/plain', entry.file.path);
       if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move';
-      card.addClass('is-dragging');
+      this.drag.begin(this.root, card);
     };
     card.ondragend = () => {
       this.dragged = null;
-      card.removeClass('is-dragging');
+      this.drag.clear(this.root);
     };
     // A single plain click only selects the card (so it can be dragged/acted on);
     // double-click opens it in the same window (the board is one back-navigation
@@ -402,7 +411,8 @@ export class VibeKanbanBasesView extends BasesView {
     destination: string,
     entries: BoardEntry[],
     statusProperty: BasesPropertyId,
-    orderProperty: BasesPropertyId
+    orderProperty: BasesPropertyId,
+    index = Number.MAX_SAFE_INTEGER
   ): Promise<void> {
     const statusKey = notePropertyName(statusProperty);
     if (!statusKey) {
@@ -421,10 +431,9 @@ export class VibeKanbanBasesView extends BasesView {
     if (!canReorder) return;
     const orderKey = notePropertyName(orderProperty);
     if (!orderKey) return;
-    const ordered = [
-      ...entries.filter((item) => item.entry.file.path !== dragged.entry.file.path && entryValue(item.entry, statusProperty) === destination),
-      dragged
-    ];
+    const ordered = entries.filter((item) => item.entry.file.path !== dragged.entry.file.path && entryValue(item.entry, statusProperty) === destination);
+    const insertAt = Math.min(Math.max(index, 0), ordered.length);
+    ordered.splice(insertAt, 0, dragged);
     for (let index = 0; index < ordered.length; index += 1) {
       await this.plugin.app.fileManager.processFrontMatter(ordered[index].entry.file, (frontmatter) => {
         frontmatter[orderKey] = (index + 1) * 1000;

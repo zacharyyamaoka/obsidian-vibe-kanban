@@ -1,6 +1,8 @@
 import { ItemView, MarkdownRenderer, Menu, Notice, TFile, WorkspaceLeaf, setIcon } from 'obsidian';
-import { ClaudeBridge, subscriptionEnv, type BridgeEvent, type SpawnLike, type TimelineEntry } from './agent-bridge';
+import { ClaudeBridge, subscriptionEnv, type AgentBridge, type BridgeEvent, type PermissionMode, type SpawnLike, type TimelineEntry } from './agent-bridge';
+import { CodexBridge } from './codex-bridge';
 import { isBackgroundRunActive, type BackgroundRunState } from './agent-background';
+import { composerAction } from './agent-composer';
 import { isSessionId, newSessionId } from './agent-session';
 import { buildContextBlock, buildIssuePrompt, extractWikiLinks, stripFrontmatter, type ContextEntry, type MentionItem } from './core';
 import { ContextPickerModal, MentionSuggest } from './mention-suggest';
@@ -71,18 +73,26 @@ interface SessionBinding {
   created: boolean;
 }
 
+/** Snapshot a follow-up at Send time so later context edits cannot change it. */
+interface PreparedTurn {
+  text: string;
+  prompt: string;
+  effort: string;
+}
+
 /**
  * The Cursor-style copilot: a chat panel that drives the user's installed,
- * authenticated `claude` CLI (no API key) through the stream-json protocol,
- * bound to a card's resumable session. Ported interaction model from the
- * like_keras Agent Console.
+ * authenticated agent CLI (no API key) — `claude` via its stream-json protocol or
+ * `codex` via its App Server JSON-RPC — bound to a card's resumable session. Both
+ * providers normalize into one timeline through the shared `AgentBridge` surface.
+ * Ported interaction model from the like_keras Agent Console.
  */
 export class VibeKanbanAgentView extends ItemView {
   private issuePath = '';
   private issue: IssueData | null = null;
   /** The selected tab. A card may have many durable agent sessions. */
   private activeSessionId = '';
-  private bridge: ClaudeBridge | null = null;
+  private bridge: AgentBridge | null = null;
   private running = false;
   private primed = false;
   private effort = 'high';
@@ -100,6 +110,10 @@ export class VibeKanbanAgentView extends ItemView {
   private backgroundPoll: number | null = null;
   private renderedTranscriptUpdated = -1;
   private seenBackgroundNative = new Set<number>();
+  /** Foreground (supervised/Codex) turns cannot outlive this view. Detached Claude
+   * turns instead write to the worker-owned durable queue. */
+  private queuedForegroundFollowUps: PreparedTurn[] = [];
+  private drainingQueuedFollowUps = false;
 
   // — Context ergonomics (Cursor / obsidian-copilot). `contextPaths` are notes the
   //   user pinned as context (shown as removable chips); `announcedContext` tracks
@@ -186,6 +200,8 @@ export class VibeKanbanAgentView extends ItemView {
     this.renderedTranscriptUpdated = -1;
     this.primed = false;
     this.running = false;
+    this.queuedForegroundFollowUps = [];
+    this.drainingQueuedFollowUps = false;
     this.entries.clear();
     this.resetContext();
   }
@@ -374,16 +390,20 @@ export class VibeKanbanAgentView extends ItemView {
       return;
     }
     this.stopBackgroundPoll();
+    if (run && !isBackgroundRunActive(run)) {
+      const file = this.plugin.app.vault.getAbstractFileByPath(this.issuePath);
+      if (file instanceof TFile && run.phase !== 'starting') {
+        // Persist the old turn's terminal state before the queued follow-up marks
+        // this same session running again. Reversing this order races the YAML
+        // record back to `stopped` while the new worker is already live.
+        await this.plugin.reconcileAgentSession(file, session, run.phase);
+      }
+    }
     if (!this.bridge) {
       this.setRunning(false);
       if (model?.phase === 'error' || run?.phase === 'error') this.statusEl.setText('error');
       else if (model?.phase === 'stopped' || run?.phase === 'stopped') this.statusEl.setText('stopped');
-    }
-    if (run && !isBackgroundRunActive(run)) {
-      const file = this.plugin.app.vault.getAbstractFileByPath(this.issuePath);
-      if (file instanceof TFile && run.phase !== 'starting') {
-        void this.plugin.reconcileAgentSession(file, session, run.phase);
-      }
+      await this.dispatchQueuedFollowUps();
     }
   }
 
@@ -642,6 +662,9 @@ export class VibeKanbanAgentView extends ItemView {
         void this.onSend();
       }
     };
+    // Cursor's useful little distinction: with an empty composer, the primary
+    // affordance is Interrupt; once there is a draft, it becomes Send again.
+    this.inputEl.oninput = () => this.updateComposerAction();
     // Bolt the `[[` / `@` note picker onto the composer; a pick also pins the note.
     this.suggest = new MentionSuggest(
       this.inputEl,
@@ -661,6 +684,7 @@ export class VibeKanbanAgentView extends ItemView {
     this.sendButton.onclick = () => void this.onSend();
 
     this.renderChips();
+    this.setRunning(this.running);
   }
 
   /** Vault notes for the mention picker, recency-first. Built once per render. */
@@ -877,6 +901,14 @@ export class VibeKanbanAgentView extends ItemView {
       await this.plugin.saveSettings();
     }
 
+    // Same rule for the agent/model/effort just chosen in the composer, so the next
+    // "New session" (and every new card) loads pre-set to this last selection.
+    await this.plugin.rememberSessionDefaults({
+      agent: this.composeAgent,
+      model: this.composeModel,
+      effort: this.composeEffort
+    });
+
     // The card note is the durable artifact — open it in the main area — then bind
     // this console to it and fire the task as the first message.
     await this.plugin.openIssue(file, 'same');
@@ -934,16 +966,18 @@ export class VibeKanbanAgentView extends ItemView {
       this.rawSummaryEl.setText(`Raw provider events ${this.rawCount}${this.rawUnknown ? ` · ${this.rawUnknown} unknown` : ''}`);
       this.rawSummaryEl.toggleClass('has-unknown', this.rawUnknown > 0);
     }
+    // Codex frames key on `method` (JSON-RPC); Claude on `type` (stream-json).
+    const label = String(event.type ?? event.method ?? '?');
     if (this.rawBodyEl) {
       const line = this.rawBodyEl.createEl('pre', { cls: `ovk-agent-raw-line${known ? '' : ' is-unknown'}` });
-      line.setText(String(event.type ?? '?') + '  ' + safeJson(event).slice(0, 2000));
+      line.setText(label + '  ' + safeJson(event).slice(0, 2000));
     }
     // Drift detected: an event type the parser doesn't know. Ask the bridge to
-    // teach itself (deduped + gated inside selfHeal).
-    if (!known) {
-      const type = String(event.type ?? 'unknown');
-      void this.plugin.selfHeal(type, event).then((dispatched) => {
-        if (dispatched) this.systemLine(`New Claude Code event “${type}” — dispatched a self-heal session to update the bridge.`);
+    // teach itself (deduped + gated inside selfHeal). Self-heal patches the Claude
+    // stream-json parser, so only dispatch it for a Claude Code session.
+    if (!known && this.activeSession()?.agent === 'claude-code') {
+      void this.plugin.selfHeal(label, event).then((dispatched) => {
+        if (dispatched) this.systemLine(`New Claude Code event “${label}” — dispatched a self-heal session to update the bridge.`);
       });
     }
   }
@@ -965,8 +999,12 @@ export class VibeKanbanAgentView extends ItemView {
     return { sessionId: active.id, hasHistory: active.started, created };
   }
 
-  /** Supervised mode keeps the existing in-process approval UI intact. */
-  private async ensureBridge(binding: SessionBinding): Promise<ClaudeBridge | null> {
+  /**
+   * Build the in-process bridge for the active session's provider. Claude Code is
+   * only routed here in supervised mode (bypass is worker-owned); Codex runs its
+   * whole App Server lifecycle here, honoring the user's bypass/supervised choice.
+   */
+  private async ensureBridge(binding: SessionBinding): Promise<AgentBridge | null> {
     if (this.bridge) return this.bridge;
     if (!this.issue) return null;
     const spawn = this.nodeSpawn();
@@ -975,12 +1013,27 @@ export class VibeKanbanAgentView extends ItemView {
       return null;
     }
     const ambientEnv = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {};
+    const env = subscriptionEnv(ambientEnv);
+    const agent = this.activeSession()?.agent ?? this.issue.agent;
+    if (agent === 'codex') {
+      const permissionMode: PermissionMode = this.plugin.settings.bypassPermissions ? 'bypass' : 'supervised';
+      this.bridge = new CodexBridge({
+        spawn,
+        cwd: this.issue.workspace,
+        sessionId: binding.sessionId,
+        hasHistory: binding.hasHistory,
+        env,
+        permissionMode,
+        emit: (event) => this.onBridgeEvent(event)
+      });
+      return this.bridge;
+    }
     this.bridge = new ClaudeBridge({
       spawn,
       cwd: this.issue.workspace,
       sessionId: binding.sessionId,
       hasHistory: binding.hasHistory,
-      env: subscriptionEnv(ambientEnv),
+      env,
       permissionMode: 'supervised',
       emit: (event) => this.onBridgeEvent(event)
     });
@@ -1000,28 +1053,34 @@ export class VibeKanbanAgentView extends ItemView {
 
   private async onSend(): Promise<void> {
     const text = this.inputEl.value.trim();
-    if (!text || this.running) return;
+    if (!text) return;
+    if (this.running) {
+      const queued = await this.queueFollowUp(text);
+      if (queued) {
+        this.inputEl.value = '';
+        this.suggest?.close();
+        this.updateComposerAction();
+      }
+      return;
+    }
+    await this.dispatchMessage(text);
+  }
+
+  /** Send one normal (not-currently-running) turn into the active conversation. */
+  private async dispatchMessage(text: string, prepared?: PreparedTurn): Promise<void> {
     const binding = await this.ensureSession();
     if (!binding) return;
     if (binding.created) await this.render(true);
     const active = this.activeSession();
-    if (active?.agent !== 'claude-code') {
-      new Notice(`${active?.agent === 'manual' ? 'Manual' : 'Codex'} sessions can be tracked here, but live in-panel chat currently supports Claude Code.`);
-      this.systemLine('This provider is not wired to the in-panel bridge yet. Use Copy agent prompt from the card or switch this session to Claude Code.', 'error');
+    if (active?.agent === 'manual') {
+      new Notice('Manual sessions are tracked here but have no in-panel runner. Use Copy agent prompt from the card.');
+      this.systemLine('Manual cards have no CLI runner. Use Copy agent prompt, or switch this session to Claude Code or Codex.', 'error');
       return;
     }
     this.inputEl.value = '';
     this.suggest?.close();
 
-    // Seed the card-as-contract on the very first message so the agent knows it
-    // is working a Kanban card. After that, follow-ups continue the session.
-    let message = this.primed || !this.issue ? text : `${buildIssuePrompt(this.issue)}\n\n---\n${text}`;
-    this.primed = true;
-
-    // Prepend any newly attached context — pinned chips plus notes the user typed
-    // inline as `[[wikilinks]]` — each described once (announcedContext dedupes).
-    const contextBlock = buildContextBlock(this.collectContextForSend(text));
-    if (contextBlock) message = `${contextBlock}\n\n---\n${message}`;
+    const turn = prepared ?? this.prepareTurn(text);
 
     await this.patchActiveSession({
       started: true,
@@ -1043,15 +1102,17 @@ export class VibeKanbanAgentView extends ItemView {
     // Bypass mode is deliberately worker-owned: no approval needs an open UI, so
     // this detached process can finish the turn after Obsidian exits. Supervised
     // mode retains the foreground bridge because an approval card is its contract.
-    if (this.plugin.settings.bypassPermissions) {
+    // Only Claude Code has the detached worker today; Codex runs in the foreground
+    // bridge below (its App Server lifecycle is not yet ported to agent-worker).
+    if (active?.agent === 'claude-code' && this.plugin.settings.bypassPermissions) {
       this.bridge?.close();
       this.bridge = null;
       const run = await this.plugin.startBackgroundRun({
         session: binding.sessionId,
         issuePath: this.issuePath,
-        userText: text,
-        prompt: message,
-        effort: this.effort,
+        userText: turn.text,
+        prompt: turn.prompt,
+        effort: turn.effort,
         cwd: this.issue?.workspace ?? '',
         hasHistory: binding.hasHistory,
         permissionMode: 'bypass'
@@ -1081,11 +1142,70 @@ export class VibeKanbanAgentView extends ItemView {
     }
     this.plugin.transcripts.record({ type: 'user', text });
     try {
-      bridge.sendPrompt(message, this.effort);
+      bridge.sendPrompt(turn.prompt, turn.effort);
     } catch (error) {
       this.setRunning(false);
       this.systemLine(String(error instanceof Error ? error.message : error), 'error');
     }
+  }
+
+  /**
+   * Queue a follow-up instead of starting a second writer for the same session.
+   * Detached Claude turns persist the FIFO beside their transcript, so a restart
+   * cannot lose what Zach typed. Foreground providers drain their in-memory FIFO
+   * once the current process reaches a terminal phase.
+   */
+  private async queueFollowUp(text: string): Promise<boolean> {
+    const active = this.activeSession();
+    if (active?.agent === 'manual') {
+      new Notice('Manual sessions are tracked here but have no in-panel runner. Use Copy agent prompt from the card.');
+      return false;
+    }
+    const turn = this.prepareTurn(text);
+    const background = isBackgroundRunActive(this.backgroundRun)
+      ? this.backgroundRun
+      : await this.plugin.getBackgroundRun(this.activeSessionId);
+    if (active?.agent === 'claude-code' && this.issue && isBackgroundRunActive(background)) {
+      this.backgroundRun = background;
+      const queued = await this.plugin.enqueueBackgroundFollowUp({
+        session: this.activeSessionId,
+        issuePath: this.issuePath,
+        userText: turn.text,
+        prompt: turn.prompt,
+        effort: turn.effort
+      });
+      if (!queued) {
+        new Notice('Could not queue the follow-up. Try Send again.');
+        return false;
+      }
+      this.statusEl.setText(`${queued} queued`);
+      return true;
+    }
+    this.queuedForegroundFollowUps.push(turn);
+    this.statusEl.setText(`${this.queuedForegroundFollowUps.length} queued`);
+    return true;
+  }
+
+  /** Start the next queued follow-up only after the preceding turn is terminal. */
+  private async dispatchQueuedFollowUps(): Promise<void> {
+    if (this.running || this.drainingQueuedFollowUps) return;
+    const turn = this.queuedForegroundFollowUps.shift();
+    if (!turn) return;
+    this.drainingQueuedFollowUps = true;
+    try {
+      await this.dispatchMessage(turn.text, turn);
+    } finally {
+      this.drainingQueuedFollowUps = false;
+    }
+  }
+
+  /** Build the immutable CLI payload at the instant the user presses Send. */
+  private prepareTurn(text: string): PreparedTurn {
+    let prompt = this.primed || !this.issue ? text : `${buildIssuePrompt(this.issue)}\n\n---\n${text}`;
+    this.primed = true;
+    const contextBlock = buildContextBlock(this.collectContextForSend(text));
+    if (contextBlock) prompt = `${contextBlock}\n\n---\n${prompt}`;
+    return { text, prompt, effort: this.effort };
   }
 
   private onBridgeEvent(event: BridgeEvent): void {
@@ -1095,7 +1215,7 @@ export class VibeKanbanAgentView extends ItemView {
     } else if (event.type === 'session') {
       this.persistSession(event.sessionId);
     } else if (event.type === 'phase') {
-      this.onPhase(event.phase);
+      void this.onPhase(event.phase);
       this.plugin.transcripts.record({ type: 'phase', phase: event.phase });
     } else if (event.type === 'native') {
       this.onNative(event.event, event.known);
@@ -1105,31 +1225,66 @@ export class VibeKanbanAgentView extends ItemView {
     }
   }
 
-  private onPhase(phase: 'running' | 'done' | 'error' | 'stopped'): void {
+  private async onPhase(phase: 'running' | 'done' | 'error' | 'stopped'): Promise<void> {
     if (phase === 'running') this.setRunning(true);
     else this.setRunning(false);
     if (phase === 'error') this.statusEl.setText('error');
     if (phase === 'stopped') this.statusEl.setText('stopped');
     const file = this.plugin.app.vault.getAbstractFileByPath(this.issuePath);
-    if (file instanceof TFile) void this.plugin.reconcileAgentSession(file, this.activeSessionId, phase);
-    else void this.patchActiveSession({ phase: phase as AgentSessionPhase });
+    if (file instanceof TFile) await this.plugin.reconcileAgentSession(file, this.activeSessionId, phase);
+    else await this.patchActiveSession({ phase: phase as AgentSessionPhase });
+    if (phase !== 'running') await this.dispatchQueuedFollowUps();
   }
 
   private setRunning(running: boolean): void {
     this.running = running;
     this.statusEl.toggleClass('is-running', running);
     this.statusEl.setText(running ? 'running…' : 'idle');
-    this.sendButton.setText(running ? 'Stop' : (this.activeSession()?.started ? 'Send' : 'Start agent'));
-    this.sendButton.onclick = running ? () => void this.stopActiveTurn() : () => void this.onSend();
+    this.updateComposerAction();
   }
 
-  private async stopActiveTurn(): Promise<void> {
-    if (this.issue && isBackgroundRunActive(this.backgroundRun)) {
+  /** Keep the primary composer action faithful to Cursor's active-turn behavior. */
+  private updateComposerAction(): void {
+    if (!this.inputEl || !this.sendButton) return;
+    const hasDraft = !!this.inputEl.value.trim();
+    const action = composerAction(this.running, hasDraft, !!this.activeSession()?.started);
+    const canSend = action !== 'stop';
+    const label = action === 'stop' ? 'Interrupt' : action === 'start' ? 'Start agent' : 'Send';
+    // Match Cursor's compact active-turn control: an empty composer offers a
+    // square interrupt icon; typing restores the upward Send arrow immediately.
+    // Idle states keep their explicit text labels because they establish what a
+    // new agent tab will do.
+    this.sendButton.empty();
+    if (this.running) setIcon(this.sendButton, canSend ? 'arrow-up' : 'square');
+    else this.sendButton.setText(label);
+    this.sendButton.toggleClass('is-icon', this.running);
+    this.sendButton.toggleClass('is-interrupt', !canSend);
+    this.sendButton.setAttr('aria-label', label);
+    this.sendButton.setAttr('title', canSend && this.running
+      ? 'Queue this message after the current turn'
+      : canSend
+        ? 'Send message'
+        : 'Interrupt the current turn');
+    this.sendButton.onclick = canSend ? () => void this.onSend() : () => void this.stopActiveTurn();
+  }
+
+  private async stopActiveTurn(): Promise<boolean> {
+    const background = isBackgroundRunActive(this.backgroundRun)
+      ? this.backgroundRun
+      : await this.plugin.getBackgroundRun(this.activeSessionId);
+    if (this.issue && isBackgroundRunActive(background)) {
+      this.backgroundRun = background;
       const stopped = await this.plugin.stopBackgroundRun(this.activeSessionId);
-      if (!stopped) new Notice('The background agent is still starting; try Stop again in a moment.');
-      return;
+      if (!stopped) new Notice('The background agent is still starting; try Interrupt again in a moment.');
+      return stopped;
     }
-    this.bridge?.interrupt();
+    // Do not reuse this bridge after an interrupt. Its old child may emit `close`
+    // slightly later; a fresh bridge avoids that old callback clearing a new turn.
+    const bridge = this.bridge;
+    if (!bridge) return false;
+    this.bridge = null;
+    bridge.interrupt();
+    return true;
   }
 
   private persistSession(sessionId: string): void {
@@ -1185,7 +1340,7 @@ export class VibeKanbanAgentView extends ItemView {
   /** Claude's actual reply — the one thing Zach always wants to see. Rendered as
    *  Markdown once complete (streams as plain text first, so it stays snappy). */
   private renderAssistant(mode: 'merge' | 'append', entry: TimelineEntry): void {
-    const record = this.ensureShell(entry, 'Claude', 'sparkles', 'assistant');
+    const record = this.ensureShell(entry, entry.title || 'Claude', 'sparkles', 'assistant');
     record.root.setAttr('data-status', entry.status ?? '');
     if (mode === 'append') {
       record.streamed = (record.streamed ?? '') + (entry.content ?? '');

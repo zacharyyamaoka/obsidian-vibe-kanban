@@ -1,7 +1,7 @@
 import { Keymap, MarkdownView, Menu, Notice, Platform, Plugin, TFile, TFolder, WorkspaceLeaf, normalizePath, setIcon } from 'obsidian';
 import { VIBE_KANBAN_AGENT_VIEW_TYPE, VibeKanbanAgentView } from './agent-chat-view';
 import { ClaudeBridge, buildSelfHealPrompt, subscriptionEnv, type SpawnLike } from './agent-bridge';
-import { backgroundJobPath, backgroundRunPath, backgroundRunsDir, isBackgroundRunActive, isBackgroundRunState, type BackgroundRunJob, type BackgroundRunState } from './agent-background';
+import { backgroundJobPath, backgroundQueuePath, backgroundRunPath, backgroundRunsDir, isBackgroundFollowUpQueue, isBackgroundRunActive, isBackgroundRunState, type BackgroundFollowUpQueue, type BackgroundRunJob, type BackgroundRunState } from './agent-background';
 import { VIBE_KANBAN_AI_VIEW_TYPE, VibeKanbanAiView } from './ai-view';
 import { isSessionId, newSessionId, resumePlan, sessionShellCommand, startPlan, terminalArgv } from './agent-session';
 import { VIBE_KANBAN_BASE_VIEW_TYPE, VibeKanbanBasesView } from './bases-board';
@@ -158,6 +158,14 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
   private usageCache: { at: number; limits: UsageLimit[] } | null = null;
   /** Prevent overlapping file-system reconciliation passes when a slow vault is busy. */
   private reconcilingBackgroundActivity = false;
+  /**
+   * Follow-up sends are asynchronous. Serialize each session's read/append/write
+   * cycle so two quick presses of Send cannot both read the same old FIFO and
+   * overwrite one another.
+   */
+  private readonly backgroundQueueWrites = new Map<string, Promise<number>>();
+  /** The one canonical, right-sidebar home for all card-bound agent chats. */
+  private agentDock: WorkspaceLeaf | null = null;
   /** Per-reading-view viewport aligners for empty issue notes. Weak ownership means
    * a discarded Obsidian leaf never keeps plugin state alive. */
   private readonly readingLauncherLayouts = new WeakMap<HTMLElement, { observer: ResizeObserver; scheduled: boolean }>();
@@ -233,6 +241,9 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
           state: { path: typeof state.path === 'string' ? state.path : '' }
         });
       }
+      // Old workspace layouts can contain a left-side or duplicate agent view.
+      // Normalize them once at layout restoration; all later openings reuse it.
+      void this.normalizeAgentDock();
       void this.reconcileBackgroundActivity();
     });
     // The worker deliberately outlives Obsidian. This small monitor makes its
@@ -251,7 +262,19 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
       // initial post-processor pass raced the metadata cache, this idempotently
       // restores the pretty card once the file cache is authoritative.
       this.refreshReadingIssueCards(file);
+      // A note may only just have become (or stopped being) an issue — resync the
+      // early "hide native properties" marker so the flash-guard tracks it.
+      this.syncIssueViewMarkers();
     }));
+    // Flag each markdown leaf as an issue view as EARLY as the workspace lets us —
+    // on leaf/file/layout changes, not the (late) card injection — so the native
+    // Properties widget is hidden before it can paint a frame ahead of the card
+    // (the "properties flash then card renders on top" glitch). See syncIssueViewMarkers.
+    const syncMarkers = (): void => this.syncIssueViewMarkers();
+    this.registerEvent(this.app.workspace.on('active-leaf-change', syncMarkers));
+    this.registerEvent(this.app.workspace.on('file-open', syncMarkers));
+    this.registerEvent(this.app.workspace.on('layout-change', syncMarkers));
+    this.app.workspace.onLayoutReady(syncMarkers);
     this.addCommand({
       id: 'new-issue',
       name: 'Create standalone Vibe Kanban issue',
@@ -362,6 +385,37 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     await this.saveData(this.settings);
   }
 
+  /**
+   * Remember the agent / model / effort the user just chose as the board-wide
+   * defaults, so the next new card, "New session" composer, and card launcher all
+   * load pre-set to the last selection ("use the last model set by default"). This
+   * mirrors how the working directory is already remembered on session create — it
+   * is deliberately NOT reactive: nothing already on screen is rewritten, only the
+   * next thing that loads picks it up. Writes (and saves) only when something
+   * actually changed, and never pins the `default` model sentinel — explicitly
+   * choosing "Default" keeps a card following the configured default instead of
+   * clobbering a previously remembered concrete model.
+   */
+  async rememberSessionDefaults(next: { agent?: AgentKind; model?: string; effort?: Effort }): Promise<void> {
+    let changed = false;
+    if (next.agent && next.agent !== this.settings.defaultAgent) {
+      this.settings.defaultAgent = next.agent;
+      changed = true;
+    }
+    if (next.model != null) {
+      const model = next.model.trim();
+      if (model && model.toLowerCase() !== 'default' && model !== this.settings.defaultModel) {
+        this.settings.defaultModel = model;
+        changed = true;
+      }
+    }
+    if (next.effort && next.effort !== this.settings.defaultEffort) {
+      this.settings.defaultEffort = next.effort;
+      changed = true;
+    }
+    if (changed) await this.saveSettings();
+  }
+
   /** Read the durable state of a detached Claude turn, if this card has one. */
   async getBackgroundRun(session: string): Promise<BackgroundRunState | null> {
     if (!isSessionId(session)) return null;
@@ -385,6 +439,65 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
       return parsed;
     } catch {
       return null;
+    }
+  }
+
+  /**
+   * Read the durable follow-up FIFO for a running detached session. The worker
+   * atomically claims the file between turns, so a missing file simply means no
+   * messages are waiting at this instant.
+   */
+  async getBackgroundQueue(session: string): Promise<BackgroundFollowUpQueue | null> {
+    if (!isSessionId(session)) return null;
+    const path = backgroundQueuePath(this.transcriptDir, session);
+    try {
+      const parsed = JSON.parse(await this.app.vault.adapter.read(path)) as unknown;
+      return isBackgroundFollowUpQueue(parsed) && parsed.session === session ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Queue a follow-up without touching the worker-owned runtime snapshot. This
+   * is the durable half of Cursor's "type while it works, then Send" interaction:
+   * Obsidian can restart and the worker still receives the message in order.
+   */
+  async enqueueBackgroundFollowUp(input: {
+    session: string;
+    issuePath: string;
+    userText: string;
+    prompt: string;
+    effort: string;
+  }): Promise<number> {
+    if (!isSessionId(input.session) || !input.userText.trim() || !input.prompt.trim()) return 0;
+    const previous = this.backgroundQueueWrites.get(input.session) ?? Promise.resolve(0);
+    const append = previous.catch(() => 0).then(async () => {
+      const adapter = this.app.vault.adapter;
+      const runsDir = backgroundRunsDir(this.transcriptDir);
+      try { await adapter.mkdir(runsDir); } catch { /* already exists */ }
+      const current = await this.getBackgroundQueue(input.session);
+      const messages = current && current.issuePath === input.issuePath ? current.messages : [];
+      const queue: BackgroundFollowUpQueue = {
+        version: 1,
+        session: input.session,
+        issuePath: input.issuePath,
+        messages: [...messages, {
+          userText: input.userText,
+          prompt: input.prompt,
+          effort: input.effort,
+          queuedAt: Date.now()
+        }],
+        updated: Date.now()
+      };
+      await adapter.write(backgroundQueuePath(this.transcriptDir, input.session), JSON.stringify(queue));
+      return queue.messages.length;
+    });
+    this.backgroundQueueWrites.set(input.session, append);
+    try {
+      return await append;
+    } finally {
+      if (this.backgroundQueueWrites.get(input.session) === append) this.backgroundQueueWrites.delete(input.session);
     }
   }
 
@@ -464,7 +577,7 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
    * owns the CLI and is the only writer of its transcript while it is active, so a
    * quit/restart cannot terminate or truncate the turn.
    */
-  async startBackgroundRun(input: Omit<BackgroundRunJob, 'version' | 'transcriptPath' | 'runtimePath'>): Promise<BackgroundRunState | null> {
+  async startBackgroundRun(input: Omit<BackgroundRunJob, 'version' | 'transcriptPath' | 'runtimePath' | 'queuePath'>): Promise<BackgroundRunState | null> {
     if (!isSessionId(input.session)) return null;
     const active = await this.getBackgroundRun(input.session);
     if (isBackgroundRunActive(active)) return active;
@@ -494,7 +607,8 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
       ...input,
       version: 1,
       transcriptPath: absolute(normalizePath(`${this.transcriptDir}/${input.session}.json`)),
-      runtimePath: absolute(runtimeRelativePath)
+      runtimePath: absolute(runtimeRelativePath),
+      queuePath: absolute(backgroundQueuePath(this.transcriptDir, input.session))
     };
 
     // Persist intent before spawning. If Obsidian exits milliseconds later, the
@@ -623,10 +737,47 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
    */
   /** The open agent console view, if any — used by context/insert commands. */
   agentView(): VibeKanbanAgentView | null {
-    for (const leaf of this.app.workspace.getLeavesOfType(VIBE_KANBAN_AGENT_VIEW_TYPE)) {
-      if (leaf.view instanceof VibeKanbanAgentView) return leaf.view;
-    }
+    const leaves = this.app.workspace.getLeavesOfType(VIBE_KANBAN_AGENT_VIEW_TYPE);
+    const preferred = leaves.find((leaf) => this.isRightAgentLeaf(leaf)) ?? leaves[0];
+    if (preferred?.view instanceof VibeKanbanAgentView) return preferred.view;
     return null;
+  }
+
+  /** Obsidian marks the right dock with this stable workspace-split class. */
+  private isRightAgentLeaf(leaf: WorkspaceLeaf): boolean {
+    // `containerEl` exists at runtime but is not exposed by Obsidian's public
+    // WorkspaceLeaf declaration, so keep the implementation detail local.
+    const host = leaf as unknown as { containerEl?: HTMLElement };
+    return !!host.containerEl?.closest('.workspace-split.mod-right-split');
+  }
+
+  /** Close only duplicate Vibe Kanban chat views; their durable session state remains on the card. */
+  private keepOnlyAgentDock(keep: WorkspaceLeaf): void {
+    this.agentDock = keep;
+    for (const leaf of this.app.workspace.getLeavesOfType(VIBE_KANBAN_AGENT_VIEW_TYPE)) {
+      if (leaf !== keep) leaf.detach();
+    }
+  }
+
+  /**
+   * A pre-OVK-36 workspace may remember an agent leaf on the left (or several of
+   * them). Copy its lightweight binding into the right dock, then remove only the
+   * redundant agent leaves. The transcript and session registry are card-backed.
+   */
+  private async normalizeAgentDock(): Promise<void> {
+    const leaves = this.app.workspace.getLeavesOfType(VIBE_KANBAN_AGENT_VIEW_TYPE);
+    if (!leaves.length) return;
+    const right = leaves.find((leaf) => this.isRightAgentLeaf(leaf));
+    if (right) {
+      this.keepOnlyAgentDock(right);
+      return;
+    }
+    const source = leaves[0];
+    const state = source.view instanceof VibeKanbanAgentView ? source.view.getState() : {};
+    const target = this.app.workspace.getRightLeaf(false);
+    if (!target) return;
+    await target.setViewState({ type: VIBE_KANBAN_AGENT_VIEW_TYPE, active: false, state });
+    this.keepOnlyAgentDock(target);
   }
 
   /**
@@ -637,8 +788,16 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
    */
   private agentLeaf(): WorkspaceLeaf | null {
     const existing = this.app.workspace.getLeavesOfType(VIBE_KANBAN_AGENT_VIEW_TYPE);
-    if (existing.length) return existing[0];
-    return this.app.workspace.getRightLeaf(false);
+    const remembered = this.agentDock;
+    if (remembered && existing.includes(remembered) && this.isRightAgentLeaf(remembered)) return remembered;
+    const right = existing.find((leaf) => this.isRightAgentLeaf(leaf));
+    if (right) {
+      this.agentDock = right;
+      return right;
+    }
+    const leaf = this.app.workspace.getRightLeaf(false);
+    if (leaf) this.agentDock = leaf;
+    return leaf;
   }
 
   async openAgentChat(file: TFile, autoStart = false): Promise<void> {
@@ -648,6 +807,7 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
       return;
     }
     await leaf.setViewState({ type: VIBE_KANBAN_AGENT_VIEW_TYPE, active: true, state: { path: file.path } });
+    this.keepOnlyAgentDock(leaf);
     if (leaf.view instanceof VibeKanbanAgentView) {
       await leaf.view.showIssue(file);
       // Start session: the note is the context, so fire the first turn with no
@@ -663,6 +823,15 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
    * box, exactly as Zach asked ("the entire note is the initial text input").
    */
   async startCardSession(file: TFile): Promise<void> {
+    // Starting an agent is itself a "this is the set I want" signal — remember the
+    // card's provider/model/effort as the board defaults for the next new session.
+    const frontmatter = this.app.metadataCache.getFileCache(file)?.frontmatter;
+    const agent = this.cardAgent(frontmatter);
+    await this.rememberSessionDefaults({
+      agent,
+      model: asString(frontmatter?.[ISSUE_PROPERTIES.model]),
+      effort: clampEffort(asString(frontmatter?.[ISSUE_PROPERTIES.effort], 'high') || 'high', EFFORT_SCALES[agent])
+    });
     await this.openAgentChat(file, true);
   }
 
@@ -679,13 +848,15 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     // No card in focus → the project-gated "New session" composer. Pass the active
     // note so a session started inside a project folder auto-assigns that project.
     const contextPath = active?.path ?? '';
-    const existing = this.app.workspace.getLeavesOfType(VIBE_KANBAN_AGENT_VIEW_TYPE);
     const leaf = this.agentLeaf();
     if (!leaf) {
       new Notice('Could not open the Vibe Kanban agent console.');
       return;
     }
-    if (!existing.length) await leaf.setViewState({ type: VIBE_KANBAN_AGENT_VIEW_TYPE, active: true, state: { path: '', contextPath } });
+    if (!(leaf.view instanceof VibeKanbanAgentView)) {
+      await leaf.setViewState({ type: VIBE_KANBAN_AGENT_VIEW_TYPE, active: true, state: { path: '', contextPath } });
+    }
+    this.keepOnlyAgentDock(leaf);
     if (leaf.view instanceof VibeKanbanAgentView) await leaf.view.showComposer(contextPath);
     await this.app.workspace.revealLeaf(leaf);
   }
@@ -698,13 +869,15 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
    */
   async openNewSessionComposer(): Promise<void> {
     const contextPath = this.app.workspace.getActiveFile()?.path ?? '';
-    const existing = this.app.workspace.getLeavesOfType(VIBE_KANBAN_AGENT_VIEW_TYPE);
     const leaf = this.agentLeaf();
     if (!leaf) {
       new Notice('Could not open the Vibe Kanban agent console.');
       return;
     }
-    if (!existing.length) await leaf.setViewState({ type: VIBE_KANBAN_AGENT_VIEW_TYPE, active: true, state: { path: '', contextPath } });
+    if (!(leaf.view instanceof VibeKanbanAgentView)) {
+      await leaf.setViewState({ type: VIBE_KANBAN_AGENT_VIEW_TYPE, active: true, state: { path: '', contextPath } });
+    }
+    this.keepOnlyAgentDock(leaf);
     if (leaf.view instanceof VibeKanbanAgentView) await leaf.view.showComposer(contextPath);
     await this.app.workspace.revealLeaf(leaf);
   }
@@ -1485,6 +1658,30 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     }
   }
 
+  /**
+   * Flag each markdown leaf's stable `.view-content` with `ovk-issue-view` the moment
+   * we can see its file is an issue note — driven by workspace/metadata events, NOT the
+   * (late) card injection. The native Properties widget is hidden off this class (with a
+   * `:not(:has(.ovk-card-render))` handoff to the toggle-aware rules once the card lands),
+   * so it never paints for a frame before the pretty card replaces it — the "properties
+   * flash, then the card re-renders on top" glitch. The class is cleared for non-issue
+   * notes and whenever the rendered-card setting is off, leaving ordinary notes untouched.
+   * `.view-content` persists across Reading/Live-Preview/Source switches within a leaf, so
+   * the guard survives mode changes without re-racing the render.
+   */
+  syncIssueViewMarkers(): void {
+    for (const leaf of this.app.workspace.getLeavesOfType('markdown')) {
+      const view = leaf.view;
+      if (!(view instanceof MarkdownView)) continue;
+      const file = view.file;
+      const frontmatter = file
+        ? (this.app.metadataCache.getFileCache(file)?.frontmatter as Record<string, unknown> | undefined)
+        : undefined;
+      const isIssue = this.settings.renderedCardView && !!file && this.isIssueFrontmatter(frontmatter);
+      view.contentEl.toggleClass('ovk-issue-view', isIssue);
+    }
+  }
+
   /** Re-run the idempotent Reading-view attachment for visible frontmatter blocks.
    * Existing cards return immediately, so ordinary note edits never flash or rebuild
    * the page; a raw card left behind by virtualization gets its renderer restored. */
@@ -1661,6 +1858,7 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
           // a level that provider's CLI would reject (e.g. Codex `ultra` → Claude `max`).
           const effort = clampEffort(asString(frontmatter?.[ISSUE_PROPERTIES.effort], 'high') || 'high', EFFORT_SCALES[value]);
           this.commitLauncherLabel(file, word, label, PROVIDER_LABELS[value], () => this.store.update(file, { agent: value, effort }));
+          void this.rememberSessionDefaults({ agent: value, effort });
         };
       }
     };
@@ -1699,6 +1897,7 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
         option.onclick = () => {
           panel.close();
           this.commitLauncherLabel(file, word, parts.text, preset, () => this.store.update(file, { model: preset }));
+          void this.rememberSessionDefaults({ model: preset });
         };
       }
     };
@@ -1737,6 +1936,7 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
         const next = scale[Number(slider.value)] ?? effort;
         panel.close();
         this.commitLauncherLabel(file, word, effortDisplay(effort), effortDisplay(next), () => this.store.update(file, { effort: next }));
+        void this.rememberSessionDefaults({ effort: next });
       };
       window.setTimeout(() => slider.focus(), 0);
     };
