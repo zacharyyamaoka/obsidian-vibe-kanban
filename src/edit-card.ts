@@ -86,6 +86,8 @@ class IssueCardWidget extends WidgetType {
  * (and above the editor's own "Linked mentions" footer), matching Reading view.
  */
 class LauncherWidget extends WidgetType {
+  private readonly layoutObservers = new WeakMap<HTMLElement, ResizeObserver>();
+
   constructor(
     private readonly plugin: ObsidianVibeKanbanPlugin,
     private readonly filePath: string,
@@ -98,7 +100,7 @@ class LauncherWidget extends WidgetType {
     return other.filePath === this.filePath && other.signature === this.signature;
   }
 
-  toDOM(): HTMLElement {
+  toDOM(view: EditorView): HTMLElement {
     const wrap = document.createElement('div');
     wrap.className = 'ovk-edit-launch';
     // Atomic, non-editable island so clicks hit the launcher's controls.
@@ -107,11 +109,55 @@ class LauncherWidget extends WidgetType {
     if (!(file instanceof TFile)) return wrap;
     const frontmatter = this.plugin.app.metadataCache.getFileCache(file)?.frontmatter as Record<string, unknown> | undefined;
     wrap.appendChild(this.plugin.buildLauncherBlock(file, frontmatter));
+    this.alignShortNoteLauncher(wrap, view);
     return wrap;
   }
 
   ignoreEvent(): boolean {
     return true;
+  }
+
+  /** A new issue is often just its frontmatter plus this launcher. CodeMirror
+   * deliberately resets block-widget margins, so CSS cannot make the launcher sit
+   * near the bottom of an otherwise empty viewport. Add only the spare viewport
+   * height as a widget-local spacer; for a real/scrolling note it is zero. */
+  private alignShortNoteLauncher(wrap: HTMLElement, view: EditorView): void {
+    let scheduled = false;
+    const align = (): void => {
+      if (scheduled) return;
+      scheduled = true;
+      window.setTimeout(() => {
+        scheduled = false;
+        if (!wrap.isConnected) return;
+
+        const scroller = view.scrollDOM;
+        const previous = Number(wrap.dataset.ovkBottomSpacer ?? '0') || 0;
+        const rect = wrap.getBoundingClientRect();
+        // The previous spacer is part of both rect.bottom and scrollHeight. Remove
+        // it conceptually before deciding whether the underlying note is short.
+        const naturalBottom = rect.bottom - previous;
+        const naturalScrollHeight = scroller.scrollHeight - previous;
+        const shortNote = naturalScrollHeight <= scroller.clientHeight + 1;
+        const next = shortNote
+          ? Math.max(0, Math.round(scroller.getBoundingClientRect().bottom - naturalBottom - 28))
+          : 0;
+
+        if (Math.abs(next - previous) < 1) return;
+        wrap.dataset.ovkBottomSpacer = String(next);
+        if (next > 0) wrap.style.setProperty('margin-top', `${next}px`, 'important');
+        else wrap.style.removeProperty('margin-top');
+      }, 0);
+    };
+
+    const observer = new ResizeObserver(align);
+    observer.observe(view.scrollDOM);
+    observer.observe(wrap);
+    this.layoutObservers.set(wrap, observer);
+    align();
+  }
+
+  destroy(dom: HTMLElement): void {
+    this.layoutObservers.get(dom)?.disconnect();
   }
 }
 

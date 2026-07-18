@@ -2,6 +2,7 @@ import { MarkdownRenderChild, Notice, TFile, setIcon } from 'obsidian';
 import { columnsFor, filterIssues, issueOrderComparator, normalizeListInput, stripWikiSyntax } from './core';
 import { NewIssueModal, NotePickerModal } from './modals';
 import type ObsidianVibeKanbanPlugin from './main';
+import { hasRunningAgentSession } from './session-registry';
 import type { BoardFilter, IssueData, IssuePriority, IssueStatus, NewIssueInput, StatusDefinition } from './types';
 import { STATUS_DEFINITIONS } from './types';
 
@@ -215,9 +216,11 @@ export class BoardController extends MarkdownRenderChild {
 
   private renderCard(parent: HTMLElement, issue: IssueData): void {
     const card = parent.createDiv({ cls: `ovk-card ovk-priority-${issue.priority}${this.selectedPath === issue.path ? ' is-selected' : ''}` });
+    const running = hasRunningAgentSession(issue.sessions);
+    if (running) card.addClass('is-running');
     card.draggable = true;
     card.tabIndex = 0;
-    card.setAttr('aria-label', `${issue.id}: ${issue.basename}`);
+    card.setAttr('aria-label', `${issue.id}: ${issue.basename}${running ? ' — agent is working' : ''}`);
     card.ondragstart = (event) => {
       this.dragged = issue;
       event.dataTransfer?.setData('text/plain', issue.path);
@@ -231,6 +234,10 @@ export class BoardController extends MarkdownRenderChild {
     card.onclick = () => {
       this.selectedPath = issue.path;
       void this.render();
+      if (running) {
+        const file = this.plugin.app.vault.getAbstractFileByPath(issue.path);
+        if (file instanceof TFile) void this.plugin.openAgentChat(file);
+      }
     };
     card.ondblclick = () => void this.openIssue(issue);
     card.onkeydown = (event) => {
@@ -249,6 +256,11 @@ export class BoardController extends MarkdownRenderChild {
     const marker = top.createSpan({ cls: `ovk-priority-marker is-${issue.priority}` });
     marker.setAttr('aria-label', issue.priority === 'none' ? 'No priority' : `${issue.priority} priority`);
     top.createSpan({ cls: 'ovk-issue-id', text: issue.id });
+    if (running) {
+      const activity = top.createSpan({ cls: 'ovk-card-activity', attr: { title: 'Agent is working in the background' } });
+      setIcon(activity.createSpan({ cls: 'ovk-live-spinner' }), 'loader-circle');
+      activity.createSpan({ text: 'Working' });
+    }
     top.createSpan({ cls: 'ovk-card-status', text: statusDefinition(issue.status).label });
     card.createDiv({ cls: 'ovk-card-title', text: issue.basename });
     if (issue.excerpt && issue.excerpt !== issue.basename) card.createDiv({ cls: 'ovk-card-excerpt', text: issue.excerpt });

@@ -7,6 +7,7 @@ import { isSessionId, newSessionId, resumePlan, sessionShellCommand, startPlan, 
 import { VIBE_KANBAN_BASE_VIEW_TYPE, VibeKanbanBasesView } from './bases-board';
 import { inlineBoardEmbed, inlineBoardInsertion, joinVaultPath, parentFolder, renderVibeKanbanBase, safeBoardName } from './board-template';
 import { discoverProjects, type ProjectRef } from './projects';
+import { hasRunningAgentSession, readAgentSessions, replaceAgentSession, shouldMoveIssueToReview, type AgentSessionPhase, type AgentSessionRecord } from './session-registry';
 import type { EditorView } from '@codemirror/view';
 import { agentLabel, asString, asStringList, buildIssuePrompt, defaultAgentContextBody, hasAgentContext, insertAgentContextIntoNote, isAiChatLink, priorityLabel, stripWikiSyntax } from './core';
 import { issueCardEditorExtension, refreshCardEffect } from './edit-card';
@@ -82,8 +83,8 @@ function resolvedDefaultModel(agent: AgentKind, settings: ObsidianVibeKanbanSett
 }
 
 /** Split a stored card model into a readable label plus whether it is the agent
- * default. A `default` card resolves to the concrete default model and is flagged so
- * the launcher can render "Default" as a muted annotation, never as the whole label. */
+ * default. A `default` card resolves to the concrete model it will actually use;
+ * the flag is needed only to mark the corresponding picker row as selected. */
 function modelLabelParts(model: string, agent: AgentKind, settings: ObsidianVibeKanbanSettings): { text: string; isDefault: boolean } {
   if (!model || model.trim().toLowerCase() === 'default') return { text: resolvedDefaultModel(agent, settings), isDefault: true };
   return { text: model, isDefault: false };
@@ -136,6 +137,11 @@ function formatCardDate(value: string): string {
   return value.replace('T', ' ').slice(0, 16).trim();
 }
 
+/** The worker's short `starting` lease is visibly active from the card's point of view. */
+function agentPhaseForBackgroundRun(phase: BackgroundRunState['phase']): AgentSessionPhase {
+  return phase === 'starting' ? 'running' : phase;
+}
+
 export default class ObsidianVibeKanbanPlugin extends Plugin {
   settings: ObsidianVibeKanbanSettings = { ...DEFAULT_SETTINGS };
   store!: IssueStore;
@@ -150,6 +156,11 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
   /** Short-TTL cache of the account plan-usage limits (`claude -p "/usage"`), shared
    *  by every card's context popover so opening it is instant after the first fetch. */
   private usageCache: { at: number; limits: UsageLimit[] } | null = null;
+  /** Prevent overlapping file-system reconciliation passes when a slow vault is busy. */
+  private reconcilingBackgroundActivity = false;
+  /** Per-reading-view viewport aligners for empty issue notes. Weak ownership means
+   * a discarded Obsidian leaf never keeps plugin state alive. */
+  private readonly readingLauncherLayouts = new WeakMap<HTMLElement, { observer: ResizeObserver; scheduled: boolean }>();
 
   async onload(): Promise<void> {
     await this.loadSettings();
@@ -222,7 +233,11 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
           state: { path: typeof state.path === 'string' ? state.path : '' }
         });
       }
+      void this.reconcileBackgroundActivity();
     });
+    // The worker deliberately outlives Obsidian. This small monitor makes its
+    // terminal state visible on the card/board even when no chat panel is open.
+    this.registerInterval(window.setInterval(() => void this.reconcileBackgroundActivity(), 1000));
     this.addRibbonIcon('bot', 'Vibe Kanban agent console', () => void this.openAgentConsole());
     // A dedicated, always-works entry to the project-gated New Session composer,
     // so starting a new session is one obvious click regardless of the active note.
@@ -230,7 +245,13 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     this.registerMarkdownPostProcessor((el, context) => this.renderIssueCard(el, context.sourcePath));
     // Live Preview (edit mode) renders the same card via a CodeMirror widget.
     this.registerEditorExtension(issueCardEditorExtension(this));
-    this.registerEvent(this.app.metadataCache.on('changed', (file) => this.refreshIssueEditors(file)));
+    this.registerEvent(this.app.metadataCache.on('changed', (file) => {
+      this.refreshIssueEditors(file);
+      // Reading view can virtualize the frontmatter section during a scroll. If its
+      // initial post-processor pass raced the metadata cache, this idempotently
+      // restores the pretty card once the file cache is authoritative.
+      this.refreshReadingIssueCards(file);
+    }));
     this.addCommand({
       id: 'new-issue',
       name: 'Create standalone Vibe Kanban issue',
@@ -364,6 +385,77 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
       return parsed;
     } catch {
       return null;
+    }
+  }
+
+  /** Old cards used `claude`; render them as the canonical Claude Code provider. */
+  private cardAgent(frontmatter: Record<string, unknown> | undefined): AgentKind {
+    const rawAgent = asString(frontmatter?.[ISSUE_PROPERTIES.agent], 'claude-code') || 'claude-code';
+    return rawAgent === 'codex' || rawAgent === 'manual' ? rawAgent : 'claude-code';
+  }
+
+  /** Parse card-local session metadata consistently in board, note, and runner code. */
+  private cardSessions(frontmatter: Record<string, unknown> | undefined): AgentSessionRecord[] {
+    const agent = this.cardAgent(frontmatter);
+    const model = asString(frontmatter?.[ISSUE_PROPERTIES.model], 'default') || 'default';
+    const effort = (asString(frontmatter?.[ISSUE_PROPERTIES.effort], 'high') || 'high') as Effort;
+    return readAgentSessions(frontmatter?.[ISSUE_PROPERTIES.sessions], {
+      session: asString(frontmatter?.[ISSUE_PROPERTIES.session]),
+      agent,
+      model,
+      effort
+    });
+  }
+
+  /**
+   * Persist a run's phase through Obsidian's frontmatter API, then make the last
+   * terminal turn visible as review. The worker never edits card Markdown itself:
+   * this avoids clobbering a live human buffer while still repairing state on restart.
+   */
+  async reconcileAgentSession(file: TFile, sessionId: string, phase: AgentSessionPhase): Promise<void> {
+    if (!isSessionId(sessionId)) return;
+    await this.app.fileManager.processFrontMatter(file, (frontmatter) => {
+      if (!this.isIssueFrontmatter(frontmatter)) return;
+      const sessions = this.cardSessions(frontmatter);
+      const current = sessions.find((session) => session.id === sessionId);
+      if (!current) return;
+      const nextSessions = replaceAgentSession(sessions, sessionId, {
+        phase,
+        updated: new Date().toISOString()
+      });
+      const status = asString(frontmatter[ISSUE_PROPERTIES.status], 'todo') || 'todo';
+      const moveToReview = shouldMoveIssueToReview(status, phase, nextSessions);
+      if (current.phase === phase && !moveToReview) return;
+      frontmatter[ISSUE_PROPERTIES.sessions] = nextSessions;
+      if (moveToReview) frontmatter[ISSUE_PROPERTIES.status] = 'review';
+      frontmatter[ISSUE_PROPERTIES.modified] = new Date().toISOString();
+    });
+  }
+
+  /**
+   * Reattach the UI to detached jobs after launch/restart and settle cards after
+   * completion. Only `running` records are polled, so completed history is inert.
+   */
+  private async reconcileBackgroundActivity(): Promise<void> {
+    if (this.reconcilingBackgroundActivity) return;
+    this.reconcilingBackgroundActivity = true;
+    try {
+      const issues = await this.store.all();
+      for (const issue of issues) {
+        const file = this.app.vault.getAbstractFileByPath(issue.path);
+        if (!(file instanceof TFile)) continue;
+        for (const session of issue.sessions) {
+          if (session.phase !== 'running' || !isSessionId(session.id)) continue;
+          const run = await this.getBackgroundRun(session.id);
+          if (!run || run.issuePath !== issue.path) continue;
+          const phase = agentPhaseForBackgroundRun(run.phase);
+          if (phase !== 'running') await this.reconcileAgentSession(file, session.id, phase);
+        }
+      }
+    } catch (error) {
+      console.error('Obsidian Vibe Kanban could not reconcile background agent activity', error);
+    } finally {
+      this.reconcilingBackgroundActivity = false;
     }
   }
 
@@ -537,13 +629,9 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     return null;
   }
 
-  /** Reuse a legacy AI-dock leaf during the migration instead of opening a second
-   * right-sidebar pane. The next setViewState swaps it to the unified agent view. */
+  /** The ongoing conversation belongs in Obsidian's left-side context pane. */
   private agentLeaf(): WorkspaceLeaf | null {
-    const agent = this.app.workspace.getLeavesOfType(VIBE_KANBAN_AGENT_VIEW_TYPE)[0];
-    if (agent) return agent;
-    const legacy = this.app.workspace.getLeavesOfType(VIBE_KANBAN_AI_VIEW_TYPE)[0];
-    return legacy ?? this.app.workspace.getRightLeaf(false);
+    return this.app.workspace.getLeftLeaf(false);
   }
 
   async openAgentChat(file: TFile, autoStart = false): Promise<void> {
@@ -1145,11 +1233,51 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
       : undefined;
     const isIssue = !!file && asString(frontmatter?.[ISSUE_PROPERTIES.marker]).toLowerCase() === ISSUE_MARKER;
     if (!isIssue) { existing?.remove(); return; }
-    if (existing) return;
+    if (existing) {
+      this.alignShortReadingLauncher(view);
+      return;
+    }
     const block = this.buildLauncherBlock(file, frontmatter);
     const footer = sizer.querySelector(':scope > .mod-footer');
     if (footer) sizer.insertBefore(block, footer);
     else sizer.appendChild(block);
+    this.alignShortReadingLauncher(view);
+  }
+
+  /** Empty Reading-view cards need the same bottom-of-viewport treatment as Live
+   * Preview. Use a measured spacer rather than a sticky/fixed element: it vanishes
+   * as soon as the underlying note genuinely needs to scroll. */
+  private alignShortReadingLauncher(view: HTMLElement): void {
+    let layout = this.readingLauncherLayouts.get(view);
+    if (!layout) {
+      const observer = new ResizeObserver(() => this.alignShortReadingLauncher(view));
+      layout = { observer, scheduled: false };
+      observer.observe(view);
+      this.readingLauncherLayouts.set(view, layout);
+      this.register(() => observer.disconnect());
+    }
+    if (layout.scheduled) return;
+    layout.scheduled = true;
+    window.setTimeout(() => {
+      layout!.scheduled = false;
+      const sizer = view.querySelector('.markdown-preview-sizer') as HTMLElement | null;
+      const block = sizer?.querySelector<HTMLElement>(':scope > .ovk-launch-block');
+      const scroller = view.querySelector('.markdown-preview-view') as HTMLElement | null;
+      if (!block || !scroller || !block.isConnected) return;
+
+      const previous = Number(block.dataset.ovkBottomSpacer ?? '0') || 0;
+      const rect = block.getBoundingClientRect();
+      const naturalBottom = rect.bottom - previous;
+      const naturalScrollHeight = scroller.scrollHeight - previous;
+      const shortNote = naturalScrollHeight <= scroller.clientHeight + 1;
+      const next = shortNote
+        ? Math.max(0, Math.round(scroller.getBoundingClientRect().bottom - naturalBottom - 28))
+        : 0;
+      if (Math.abs(next - previous) < 1) return;
+      block.dataset.ovkBottomSpacer = String(next);
+      if (next > 0) block.style.setProperty('margin-top', `${next}px`, 'important');
+      else block.style.removeProperty('margin-top');
+    }, 0);
   }
 
   /** The note rendered in a given reading-view element, via the markdown leaf that
@@ -1220,6 +1348,17 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
       this.openStatusMenu(event, file, status);
     };
 
+    const sessions = this.cardSessions(frontmatter);
+    if (hasRunningAgentSession(sessions)) {
+      const activity = pills.createEl('button', {
+        cls: 'ovk-render-pill ovk-render-activity',
+        attr: { type: 'button', title: 'An agent is actively working. Open the live chat.', 'aria-label': 'Open active agent chat' }
+      });
+      setIcon(activity.createSpan({ cls: 'ovk-live-spinner' }), 'loader-circle');
+      activity.createSpan({ text: 'Working' });
+      activity.onclick = () => void this.openAgentChat(file);
+    }
+
     const priority = asString(frontmatter?.[ISSUE_PROPERTIES.priority], 'none');
     if (priority !== 'none') {
       const priorityPill = pills.createDiv({ cls: 'ovk-render-pill' });
@@ -1236,7 +1375,7 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
 
     // Resolve `default` to the concrete model here too, so the summary chip reads the
     // model that will run (e.g. "Claude Code · Opus 4.8 · high"), never a bare "default".
-    const chipAgent = (asString(frontmatter?.[ISSUE_PROPERTIES.agent], 'claude-code') || 'claude-code') as AgentKind;
+    const chipAgent = this.cardAgent(frontmatter);
     const agentBits = [
       agentLabel(chipAgent),
       modelLabelParts(asString(frontmatter?.[ISSUE_PROPERTIES.model], 'default'), chipAgent, this.settings).text,
@@ -1338,6 +1477,19 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     }
   }
 
+  /** Re-run the idempotent Reading-view attachment for visible frontmatter blocks.
+   * Existing cards return immediately, so ordinary note edits never flash or rebuild
+   * the page; a raw card left behind by virtualization gets its renderer restored. */
+  private refreshReadingIssueCards(file: TFile): void {
+    for (const leaf of this.app.workspace.getLeavesOfType('markdown')) {
+      const view = leaf.view;
+      if (!(view instanceof MarkdownView) || view.file?.path !== file.path) continue;
+      for (const frontmatterEl of Array.from(view.contentEl.querySelectorAll<HTMLElement>('.mod-frontmatter'))) {
+        this.renderIssueCard(frontmatterEl, file.path);
+      }
+    }
+  }
+
   /**
    * The standalone launcher block rendered at the bottom of an issue note (below
    * the body) in both Reading view and Live Preview. Reuses the flat `.ovk-card-render`
@@ -1361,9 +1513,16 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
    * exists it collapses to **Resume session**, reopening that exact conversation.
    */
   private renderCardLauncher(card: HTMLElement, file: TFile, frontmatter: Record<string, unknown> | undefined): void {
-    const agent = (asString(frontmatter?.[ISSUE_PROPERTIES.agent], 'claude-code') || 'claude-code') as AgentKind;
-    const session = asString(frontmatter?.[ISSUE_PROPERTIES.session]);
-    const hasSession = isSessionId(session);
+    const agent = this.cardAgent(frontmatter);
+    const selectedSession = asString(frontmatter?.[ISSUE_PROPERTIES.session]);
+    const sessions = this.cardSessions(frontmatter);
+    const sessionRecord = sessions.find((candidate) => candidate.id === selectedSession)
+      ?? sessions.find((candidate) => candidate.phase === 'running')
+      ?? sessions.find((candidate) => !candidate.archived)
+      ?? null;
+    const session = sessionRecord?.id ?? selectedSession;
+    const hasSession = !!sessionRecord;
+    const running = hasRunningAgentSession(sessions);
     const manual = agent === 'manual';
 
     const panel = card.createDiv({ cls: 'ovk-launch' });
@@ -1395,6 +1554,15 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     } else if (!manual) {
       head.createSpan({ cls: 'ovk-launch-tag', text: 'the note above is the context' });
     }
+    if (running) {
+      const activity = head.createEl('button', {
+        cls: 'ovk-launch-running',
+        attr: { type: 'button', title: 'An agent is actively working in the background. Open the live chat.' }
+      });
+      setIcon(activity.createSpan({ cls: 'ovk-live-spinner' }), 'loader-circle');
+      activity.createSpan({ text: 'Working in background' });
+      activity.onclick = () => void this.openAgentChat(file);
+    }
 
     // The one-line launch bar (Zach's layout: "[PROVIDER] [MODEL] [EFFORT] … [Start
     // session]"). The config reads as a minimal, clickable sentence on the left;
@@ -1424,9 +1592,9 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
       setIcon(copyIcon, 'clipboard-copy');
       copyIcon.onclick = () => void this.copyIssuePrompt(file);
       const primary = right.createEl('button', { cls: 'ovk-launch-button ovk-launch-primary', attr: { type: 'button' } });
-      setIcon(primary.createSpan({ cls: 'ovk-launch-button-icon' }), hasSession ? 'play' : 'rocket');
-      primary.createSpan({ text: hasSession ? 'Resume session' : 'Start session' });
-      primary.onclick = () => void (hasSession ? this.openAgentChat(file) : this.startCardSession(file));
+      setIcon(primary.createSpan({ cls: `ovk-launch-button-icon${running ? ' ovk-live-spinner' : ''}` }), running ? 'loader-circle' : hasSession ? 'play' : 'rocket');
+      primary.createSpan({ text: running ? 'Open live session' : hasSession ? 'Resume session' : 'Start session' });
+      primary.onclick = () => void (running || hasSession ? this.openAgentChat(file) : this.startCardSession(file));
     }
 
     const chats = this.collectChatLinks(file);
@@ -1464,18 +1632,6 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     if (span) span.setText(text);
   }
 
-  /** Append a muted annotation after a launch word (e.g. model "Default"), so the
-   * word's primary text stays the readable value and the tag reads as secondary. */
-  private setWordNote(word: HTMLElement, text: string): void {
-    let note = word.querySelector<HTMLElement>('.ovk-launch-word-note');
-    if (!note) note = word.createSpan({ cls: 'ovk-launch-word-note' });
-    note.setText(text);
-  }
-
-  private clearWordNote(word: HTMLElement): void {
-    word.querySelector<HTMLElement>('.ovk-launch-word-note')?.remove();
-  }
-
   /** Provider word → a compact picker, styled as part of the launcher rather
    * than as Obsidian's generic context menu. */
   private renderProviderWord(
@@ -1502,17 +1658,14 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     };
   }
 
-  /** Model word → an in-context Claude-Code-style model picker. The word reads as the
-   * concrete model that will run (never the bare "default"): a `default` card shows the
-   * resolved model with a muted "Default" annotation, so you can read from the outside
-   * which model is in use. The label changes optimistically before the metadata cache
-   * redraws the card, so Reading view, Live Preview, and a still-open popover can never
-   * leave a stale model word. */
+  /** Model word → an in-context Claude-Code-style model picker. A `default` card
+   * reads as the concrete model that will run; only the picker retains its muted
+   * Default annotation. The label changes optimistically before the metadata cache
+   * redraws the card, so no surface can leave a stale model word. */
   private renderModelWord(parent: HTMLElement, file: TFile, frontmatter: Record<string, unknown> | undefined, agent: AgentKind): void {
     const model = asString(frontmatter?.[ISSUE_PROPERTIES.model], 'default') || 'default';
     const parts = modelLabelParts(model, agent, this.settings);
     const word = this.launchWord(parent, parts.text, 'Model — click to switch');
-    if (parts.isDefault) this.setWordNote(word, 'Default');
     word.onclick = () => {
       const panel = this.floatingPanel(word, 'ovk-launch-pop ovk-launch-picker');
       panel.el.createDiv({ cls: 'ovk-launch-picker-title', text: 'Models' });
@@ -1526,7 +1679,6 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
       defaultRow.onclick = () => {
         panel.close();
         this.commitLauncherLabel(file, word, parts.text, resolvedDefault, () => this.store.update(file, { model: 'default' }));
-        this.setWordNote(word, 'Default');
       };
       panel.el.createDiv({ cls: 'ovk-launch-picker-separator' });
 
@@ -1539,7 +1691,6 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
         option.onclick = () => {
           panel.close();
           this.commitLauncherLabel(file, word, parts.text, preset, () => this.store.update(file, { model: preset }));
-          this.clearWordNote(word);
         };
       }
     };

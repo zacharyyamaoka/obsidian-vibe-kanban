@@ -140,3 +140,27 @@ export function replaceAgentSession(
 export function visibleAgentSessions(sessions: AgentSessionRecord[]): AgentSessionRecord[] {
   return sessions.filter((session) => !session.archived);
 }
+
+/** A card is genuinely live only while one of its durable session records is live. */
+export function hasRunningAgentSession(sessions: AgentSessionRecord[]): boolean {
+  return sessions.some((session) => !session.archived && session.phase === 'running');
+}
+
+/** Terminal phases need a human decision; `running` is the only active phase. */
+export function isTerminalAgentSessionPhase(phase: AgentSessionPhase): boolean {
+  return phase === 'done' || phase === 'error' || phase === 'stopped';
+}
+
+/**
+ * Move a card into review only after the last active agent has stopped. This keeps
+ * parallel agent tabs honest: one finished worker cannot hide another live one.
+ */
+export function shouldMoveIssueToReview(
+  status: string,
+  completedPhase: AgentSessionPhase,
+  sessions: AgentSessionRecord[]
+): boolean {
+  return isTerminalAgentSessionPhase(completedPhase)
+    && (status === 'todo' || status === 'in-progress')
+    && !hasRunningAgentSession(sessions);
+}

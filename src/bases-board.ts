@@ -11,6 +11,7 @@ import {
 import { agentLabel, insertAgentContextIntoNote, stripWikiSyntax } from './core';
 import { folderFromInFolderFilter } from './board-template';
 import type ObsidianVibeKanbanPlugin from './main';
+import { hasRunningAgentSession } from './session-registry';
 import {
   ISSUE_MARKER,
   ISSUE_PROPERTIES,
@@ -283,10 +284,12 @@ export class VibeKanbanBasesView extends BasesView {
   private renderCard(parent: HTMLElement, boardEntry: BoardEntry): void {
     const { entry, issue } = boardEntry;
     const card = parent.createDiv({ cls: `ovk-card ovk-priority-${issue.priority}` });
+    const running = hasRunningAgentSession(issue.sessions);
+    if (running) card.addClass('is-running');
     if (entry.file.path === this.selectedPath) card.addClass('is-selected');
     card.draggable = true;
     card.tabIndex = 0;
-    card.setAttr('aria-label', `${issue.id}: ${issue.basename}`);
+    card.setAttr('aria-label', `${issue.id}: ${issue.basename}${running ? ' — agent is working' : ''}`);
     card.ondragstart = (event) => {
       this.dragged = boardEntry;
       event.dataTransfer?.setData('text/plain', entry.file.path);
@@ -307,6 +310,10 @@ export class VibeKanbanBasesView extends BasesView {
         return;
       }
       this.selectCard(card, entry.file.path);
+      // A live card is primarily a conversation, not a static note. Keep the
+      // ordinary double-click → note contract, but one click on active work opens
+      // the left-side chat where its transcript and input already live.
+      if (running) void this.plugin.openAgentChat(entry.file);
     };
     card.ondblclick = (event) => {
       if (Keymap.isModEvent(event)) return;
@@ -316,7 +323,8 @@ export class VibeKanbanBasesView extends BasesView {
     card.onkeydown = (event) => {
       if (event.key === 'Enter') {
         event.preventDefault();
-        void this.plugin.openIssue(entry.file, Keymap.isModEvent(event) ? 'window' : 'same');
+        if (running && !Keymap.isModEvent(event)) void this.plugin.openAgentChat(entry.file);
+        else void this.plugin.openIssue(entry.file, Keymap.isModEvent(event) ? 'window' : 'same');
       } else if (event.key === ' ') {
         event.preventDefault();
         this.selectCard(card, entry.file.path);
@@ -327,6 +335,11 @@ export class VibeKanbanBasesView extends BasesView {
     const marker = top.createSpan({ cls: `ovk-priority-marker is-${issue.priority}` });
     marker.setAttr('aria-label', issue.priority === 'none' ? 'No priority' : `${issue.priority} priority`);
     top.createSpan({ cls: 'ovk-issue-id', text: issue.id });
+    if (running) {
+      const activity = top.createSpan({ cls: 'ovk-card-activity', attr: { title: 'Agent is working in the background' } });
+      setIcon(activity.createSpan({ cls: 'ovk-live-spinner' }), 'loader-circle');
+      activity.createSpan({ text: 'Working' });
+    }
     card.createDiv({ cls: 'ovk-card-title', text: issue.basename });
     const description = issue.description || issue.excerpt;
     if (description && description !== issue.basename) card.createDiv({ cls: 'ovk-card-excerpt', text: description });

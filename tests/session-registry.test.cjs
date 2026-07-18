@@ -5,7 +5,10 @@ const {
   readAgentSessions,
   replaceAgentSession,
   sessionTitle,
-  visibleAgentSessions
+  visibleAgentSessions,
+  hasRunningAgentSession,
+  isTerminalAgentSessionPhase,
+  shouldMoveIssueToReview
 } = require('../.test-dist/session-registry.cjs');
 
 const id = '11111111-2222-4333-8444-555555555555';
@@ -46,4 +49,42 @@ test('registry rejects malformed rows, retains archived history, and patches imm
   assert.equal(patched[0].phase, 'running');
   assert.equal(patched[0].title, 'A fresh task title');
   assert.equal(sessions[0].phase, 'done');
+});
+
+test('only a durable running session makes a card visibly active', () => {
+  const completed = newAgentSession({ id, agent: 'claude-code', model: 'default', effort: 'high', now: 'now' });
+  completed.phase = 'done';
+  const live = newAgentSession({
+    id: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+    agent: 'claude-code',
+    model: 'default',
+    effort: 'high',
+    now: 'now'
+  });
+  live.phase = 'running';
+  assert.equal(hasRunningAgentSession([completed]), false);
+  assert.equal(hasRunningAgentSession([completed, live]), true);
+  assert.equal(hasRunningAgentSession([{ ...live, archived: true }]), false);
+});
+
+test('a terminal final turn moves active work to review but never hides another live turn', () => {
+  const finished = newAgentSession({ id, agent: 'claude-code', model: 'default', effort: 'high', now: 'now' });
+  finished.phase = 'done';
+  const live = newAgentSession({
+    id: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+    agent: 'claude-code',
+    model: 'default',
+    effort: 'high',
+    now: 'now'
+  });
+  live.phase = 'running';
+  assert.equal(isTerminalAgentSessionPhase('done'), true);
+  assert.equal(isTerminalAgentSessionPhase('error'), true);
+  assert.equal(isTerminalAgentSessionPhase('stopped'), true);
+  assert.equal(isTerminalAgentSessionPhase('running'), false);
+  assert.equal(shouldMoveIssueToReview('in-progress', 'done', [finished]), true);
+  assert.equal(shouldMoveIssueToReview('todo', 'error', [finished]), true);
+  assert.equal(shouldMoveIssueToReview('in-progress', 'done', [finished, live]), false);
+  assert.equal(shouldMoveIssueToReview('review', 'done', [finished]), false);
+  assert.equal(shouldMoveIssueToReview('done', 'done', [finished]), false);
 });

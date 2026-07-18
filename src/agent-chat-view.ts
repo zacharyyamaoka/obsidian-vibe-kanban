@@ -346,6 +346,12 @@ export class VibeKanbanAgentView extends ItemView {
       if (model?.phase === 'error' || run?.phase === 'error') this.statusEl.setText('error');
       else if (model?.phase === 'stopped' || run?.phase === 'stopped') this.statusEl.setText('stopped');
     }
+    if (run && !isBackgroundRunActive(run)) {
+      const file = this.plugin.app.vault.getAbstractFileByPath(this.issuePath);
+      if (file instanceof TFile && run.phase !== 'starting') {
+        void this.plugin.reconcileAgentSession(file, session, run.phase);
+      }
+    }
   }
 
   /** Restore the raw-event/self-heal seam when a worker outlives the panel. */
@@ -960,10 +966,10 @@ export class VibeKanbanAgentView extends ItemView {
     await this.render(true);
     this.appendUserBubble(text);
     this.setRunning(true);
-    if (this.issue?.status === 'todo') {
-      const file = this.plugin.app.vault.getAbstractFileByPath(this.issuePath);
-      if (file instanceof TFile) void this.plugin.store.update(file, { status: 'in-progress' });
-    }
+    // Starting (or resuming) a turn is the explicit workflow transition: a card
+    // leaves To do/review and becomes In progress before the runner is detached.
+    const issueFile = this.plugin.app.vault.getAbstractFileByPath(this.issuePath);
+    if (issueFile instanceof TFile) await this.plugin.store.update(issueFile, { status: 'in-progress' });
 
     // Bypass mode is deliberately worker-owned: no approval needs an open UI, so
     // this detached process can finish the turn after Obsidian exits. Supervised
@@ -1035,11 +1041,14 @@ export class VibeKanbanAgentView extends ItemView {
     else this.setRunning(false);
     if (phase === 'error') this.statusEl.setText('error');
     if (phase === 'stopped') this.statusEl.setText('stopped');
-    void this.patchActiveSession({ phase: phase as AgentSessionPhase });
+    const file = this.plugin.app.vault.getAbstractFileByPath(this.issuePath);
+    if (file instanceof TFile) void this.plugin.reconcileAgentSession(file, this.activeSessionId, phase);
+    else void this.patchActiveSession({ phase: phase as AgentSessionPhase });
   }
 
   private setRunning(running: boolean): void {
     this.running = running;
+    this.statusEl.toggleClass('is-running', running);
     this.statusEl.setText(running ? 'running…' : 'idle');
     this.sendButton.setText(running ? 'Stop' : (this.activeSession()?.started ? 'Send' : 'Start agent'));
     this.sendButton.onclick = running ? () => void this.stopActiveTurn() : () => void this.onSend();

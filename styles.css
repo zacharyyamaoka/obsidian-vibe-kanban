@@ -44,7 +44,7 @@
 }
 
 /* A Base opened in its own tab is a direct child of Obsidian's full-height
-   \`view-content\`. Let that board own all of the available pane height; the
+   view-content. Let that board own all of the available pane height; the
    capped rule above remains the deliberate contract for an inline embed. */
 .view-content > .bases-view:has(> .ovk-bases-root) {
   padding-bottom: 0;
@@ -481,6 +481,34 @@
   gap: 6px;
   color: var(--ovk-muted);
   font-size: var(--font-ui-smaller);
+}
+
+/* A card is visibly live only when its persisted session registry says an agent
+   is actually running. The label avoids making a static in-progress status look
+   like a process heartbeat. */
+.ovk-card.is-running {
+  border-color: color-mix(in srgb, var(--color-orange, var(--interactive-accent)) 48%, var(--ovk-border));
+}
+
+.ovk-card-activity {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  color: var(--color-orange, var(--interactive-accent));
+  font-size: calc(var(--font-ui-smaller) - 1px);
+  font-weight: 600;
+}
+
+.ovk-live-spinner {
+  display: inline-flex;
+  flex: none;
+}
+
+.ovk-live-spinner svg {
+  width: 13px;
+  height: 13px;
+  animation: ovk-spin 0.85s linear infinite;
 }
 
 .ovk-priority-marker {
@@ -974,6 +1002,15 @@
   background: var(--background-modifier-hover);
 }
 
+.ovk-render-activity {
+  color: var(--color-orange, var(--interactive-accent));
+  cursor: pointer;
+}
+
+.ovk-render-activity:hover {
+  background: color-mix(in srgb, var(--color-orange, var(--interactive-accent)) 14%, var(--ovk-hover));
+}
+
 .ovk-render-pill-caret {
   display: inline-flex;
   margin-left: 1px;
@@ -1034,8 +1071,27 @@
 
 .ovk-launch-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+}
+
+.ovk-launch-running {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-orange, var(--interactive-accent));
+  font: inherit;
+  font-size: var(--font-ui-smaller);
+  cursor: pointer;
+}
+
+.ovk-launch-running:hover {
+  color: var(--text-normal);
 }
 
 .ovk-launch-title {
@@ -1155,13 +1211,6 @@
 
 .ovk-launch-word.is-muted {
   color: var(--text-muted);
-}
-
-/* Muted annotation after a word's primary text (e.g. model "Default"): the readable
-   model name stays primary, the tag reads as secondary. */
-.ovk-launch-word-note {
-  color: var(--text-muted);
-  font-size: var(--font-ui-smaller);
 }
 
 .ovk-launch-word-icon {
@@ -2003,7 +2052,24 @@
 .ovk-agent-model { width: 92px; padding: 0 6px; }
 .ovk-agent-effort { display: inline-flex; align-items: center; gap: 6px; color: var(--ovk-muted); font-size: var(--font-ui-smaller); }
 .ovk-agent-effort select { min-height: 24px; padding: 0 6px; font-size: var(--font-ui-smaller); }
-.ovk-agent-status { margin-left: auto; color: var(--ovk-muted); font-size: var(--font-ui-smaller); font-variant-numeric: tabular-nums; }
+.ovk-agent-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  color: var(--ovk-muted);
+  font-size: var(--font-ui-smaller);
+  font-variant-numeric: tabular-nums;
+}
+.ovk-agent-status.is-running::before {
+  width: 10px;
+  height: 10px;
+  border: 1.5px solid color-mix(in srgb, var(--color-orange, var(--interactive-accent)) 35%, transparent);
+  border-top-color: var(--color-orange, var(--interactive-accent));
+  border-radius: 50%;
+  content: '';
+  animation: ovk-spin 0.85s linear infinite;
+}
 
 /* Card-scoped agent tabs: familiar Cursor geometry, but neutral Obsidian chrome.
    The + and history doors belong to the current card's session registry. */
@@ -2144,6 +2210,14 @@
   animation: ovk-pulse 1.4s ease-out infinite;
 }
 @keyframes ovk-pulse { to { box-shadow: 0 0 0 6px transparent; } }
+@keyframes ovk-spin { to { transform: rotate(360deg); } }
+
+@media (prefers-reduced-motion: reduce) {
+  .ovk-live-spinner svg,
+  .ovk-agent-status.is-running::before {
+    animation: none;
+  }
+}
 .ovk-msg-body {
   white-space: pre-wrap;
   word-break: break-word;
