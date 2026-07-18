@@ -534,6 +534,10 @@
   align-items: center;
   gap: 4px;
   margin-left: auto;
+  /* Keep the spinner · "Working" · clock on one line even on a narrow card — it
+     otherwise wraps ("1h" / "04m") and squeezes the issue id onto two rows. */
+  flex: none;
+  white-space: nowrap;
   color: var(--color-orange, var(--interactive-accent));
   font-size: calc(var(--font-ui-smaller) - 1px);
   font-weight: 600;
@@ -574,6 +578,7 @@
   color: var(--ovk-muted);
   font-size: var(--font-ui-smaller);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .ovk-card-status {
