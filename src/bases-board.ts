@@ -209,10 +209,9 @@ export class VibeKanbanBasesView extends BasesView {
     // board (Zach: "an expand icon in the right corner … or if I ctrl click on the
     // top bar" — and "when I click the top bar it should open"). Both affordances
     // point at the same base and only appear on an embed; `embedBaseFile()` is null
-    // on the already-full-screen tab. A plain click opens the full board in place
-    // (reusing the active leaf, so the back arrow returns to the host note);
-    // Ctrl/Cmd-click opens it in a separate window — the same convention as the
-    // expand button and the card clicks below.
+    // on the already-full-screen tab. A plain click opens the full board in a new
+    // tab (the host note stays open in its own tab); Ctrl/Cmd-click opens it in a
+    // separate window — the same convention as the expand button below.
     const fullBoardBase = this.embedBaseFile();
     if (fullBoardBase) {
       identity.addClass('ovk-identity-expandable');
@@ -536,17 +535,15 @@ export class VibeKanbanBasesView extends BasesView {
 
   /**
    * Open the full-screen version of an embedded board: its backing `.base` becomes
-   * the whole-pane board. A plain open reuses the **active leaf** (the one showing
-   * the host note), so the board replaces it in place and Obsidian's back arrow
-   * returns to the host note — the same `getLeaf(false)` convention as opening a
-   * card. Opening it in a *new tab* would give the board its own fresh history with
-   * no "back", which is exactly what Zach hit ("opening in a new window so I cannot
-   * quickly jump back"). Ctrl/Cmd-click still pops a separate window on desktop.
+   * the whole-pane board. A plain open lands it in a **new tab** in the same window
+   * (`getLeaf('tab')`), so the host note stays open in its own tab and you can switch
+   * straight back to it. Ctrl/Cmd-click opens it in a separate window on desktop
+   * instead (Zach: "open a new tab, not a new window").
    */
   private async openFullBoard(base: TFile, newWindow: boolean): Promise<void> {
     const leaf = newWindow && Platform.isDesktopApp
       ? this.plugin.app.workspace.getLeaf('window')
-      : this.plugin.app.workspace.getLeaf(false);
+      : this.plugin.app.workspace.getLeaf('tab');
     await leaf.openFile(base);
     await this.plugin.app.workspace.revealLeaf(leaf);
   }

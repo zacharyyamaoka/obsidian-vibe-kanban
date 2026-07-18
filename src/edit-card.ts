@@ -100,19 +100,25 @@ function buildDecorations(state: EditorState, plugin: ObsidianVibeKanbanPlugin):
   // Hide the injected agent-context `%%…%%` pointer. It has to stay in the file — a
   // CLI agent (Claude Code / Codex) reads it off disk as "the note is the prompt" —
   // but the human should never see it in the card. Reading view drops `%%` comments
-  // natively; Live Preview only dims them, so collapse the block here.
+  // natively; Live Preview only dims them, so collapse the block here, *unconditionally*
+  // (it never reveals on caret entry — drop to raw **Source** mode to read/edit it).
   //
-  // Zach works in edit mode (Live Preview) and the dimmed `%%` was distracting, so
-  // the block is now hidden *unconditionally* — it never reveals on caret entry.
-  // "Hidden text doesn't render even in edit mode; it only shows up in source" — so to
-  // read or edit the pointer, drop to raw **View source** mode where it appears as-is.
-  const docText = state.doc.toString();
-  const commentRange = agentContextCommentRange(docText);
+  // This is a BLOCK replace over whole lines, NOT an inline one. An inline replace that
+  // spans line breaks collapses the comment to a single point the caret can land on but
+  // not leave — arrow keys go dead "just below the properties" — and it reflows/flashes
+  // on edits. A block replace removes the lines from layout entirely, so the caret skips
+  // cleanly past the hidden region and nothing flashes.
+  const commentRange = agentContextCommentRange(state.doc.toString());
   if (commentRange) {
-    // Swallow the blank line(s) after the closing `%%` so the body starts clean.
-    let to = commentRange.to;
-    while (to < docText.length && docText[to] === '\n') to += 1;
-    builder.add(commentRange.from, to, Decoration.replace({}));
+    const startLine = state.doc.lineAt(commentRange.from);
+    const endLine = state.doc.lineAt(commentRange.to);
+    const from = startLine.from;
+    // End at the START of the line after the comment, so the whole block (including its
+    // trailing newline) is covered on line boundaries and the visible body starts clean.
+    const to = endLine.number < state.doc.lines
+      ? state.doc.line(endLine.number + 1).from
+      : state.doc.length;
+    if (to > from) builder.add(from, to, Decoration.replace({ block: true }));
   }
 
   return builder.finish();

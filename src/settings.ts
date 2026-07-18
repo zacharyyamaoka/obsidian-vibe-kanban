@@ -146,7 +146,7 @@ export class ObsidianVibeKanbanSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('Rendered card view')
-      .setDesc('In Reading mode, replace an issue note’s raw Properties list with a clean, Vibe Kanban-style card (status, priority, workspace, agent, contexts) plus an AI-session panel. A “Properties” toggle and “View source” always reveal the underlying YAML. Turn this off to see the plain Obsidian properties.')
+      .setDesc('In Reading mode, replace an issue note’s raw Properties list with a clean, Vibe Kanban-style card (status, priority, workspace, agent, contexts). The card’s Agent action opens the right-side session dock; chats never render inside the note. A “Properties” toggle and “View source” always reveal the underlying YAML.')
       .addToggle((toggle) => toggle.setValue(this.plugin.settings.renderedCardView).onChange(async (value) => {
         this.plugin.settings.renderedCardView = value;
         await this.plugin.saveSettings();

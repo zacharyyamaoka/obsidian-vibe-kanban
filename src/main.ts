@@ -1,4 +1,4 @@
-import { Keymap, MarkdownView, Notice, Platform, Plugin, TFile, TFolder, WorkspaceLeaf, normalizePath, setIcon } from 'obsidian';
+import { Keymap, MarkdownView, Menu, Notice, Platform, Plugin, TFile, TFolder, WorkspaceLeaf, normalizePath, setIcon } from 'obsidian';
 import { VIBE_KANBAN_AGENT_VIEW_TYPE, VibeKanbanAgentView } from './agent-chat-view';
 import { ClaudeBridge, buildSelfHealPrompt, subscriptionEnv, type SpawnLike } from './agent-bridge';
 import { backgroundJobPath, backgroundRunPath, backgroundRunsDir, isBackgroundRunActive, isBackgroundRunState, type BackgroundRunJob, type BackgroundRunState } from './agent-background';
@@ -14,7 +14,7 @@ import { IssueStore } from './issue-store';
 import { TranscriptStore } from './transcript-store';
 import { NewBoardModal, NewIssueModal } from './modals';
 import { DEFAULT_SETTINGS, ObsidianVibeKanbanSettingTab } from './settings';
-import { ISSUE_MARKER, ISSUE_PROPERTIES, STATUS_DEFINITIONS, type AgentKind, type BoardFilter, type Effort, type NewBoardInput, type NewIssueInput, type ObsidianVibeKanbanSettings, type OpenTarget } from './types';
+import { ISSUE_MARKER, ISSUE_PROPERTIES, STATUS_DEFINITIONS, type AgentKind, type BoardFilter, type Effort, type IssuePriority, type IssueStatus, type NewBoardInput, type NewIssueInput, type ObsidianVibeKanbanSettings, type OpenTarget, type StatusDefinition } from './types';
 
 /**
  * Per-provider effort scales (Faster → Smarter), each matching that CLI's exact
@@ -210,6 +210,19 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     });
     this.registerView(VIBE_KANBAN_AI_VIEW_TYPE, (leaf) => new VibeKanbanAiView(leaf, this));
     this.registerView(VIBE_KANBAN_AGENT_VIEW_TYPE, (leaf) => new VibeKanbanAgentView(leaf, this));
+    // A workspace saved before this refactor can still contain the lightweight
+    // legacy AI summary dock. Migrate that leaf on layout restore so there is one
+    // card-aware right-panel surface rather than two competing AI experiences.
+    this.app.workspace.onLayoutReady(() => {
+      for (const leaf of this.app.workspace.getLeavesOfType(VIBE_KANBAN_AI_VIEW_TYPE)) {
+        const state = leaf.view instanceof VibeKanbanAiView ? leaf.view.getState() : {};
+        void leaf.setViewState({
+          type: VIBE_KANBAN_AGENT_VIEW_TYPE,
+          active: false,
+          state: { path: typeof state.path === 'string' ? state.path : '' }
+        });
+      }
+    });
     this.addRibbonIcon('bot', 'Vibe Kanban agent console', () => void this.openAgentConsole());
     // A dedicated, always-works entry to the project-gated New Session composer,
     // so starting a new session is one obvious click regardless of the active note.
@@ -1103,10 +1116,12 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     setIcon(propsButton.createSpan({ cls: 'ovk-render-chip-icon' }), 'list');
     propsButton.createSpan({ text: 'Properties' });
     propsButton.onclick = () => onToggleProps(propsButton);
-    const sourceButton = actions.createEl('button', { cls: 'ovk-render-chip-button', attr: { type: 'button' } });
-    setIcon(sourceButton.createSpan({ cls: 'ovk-render-chip-icon' }), 'code');
-    sourceButton.createSpan({ text: 'View source' });
-    sourceButton.onclick = () => void this.openInSource(file);
+    // "View source" was removed — Obsidian already exposes source mode (the ⋮ menu /
+    // command palette), and Zach asked to drop the redundant button.
+    const subtaskButton = actions.createEl('button', { cls: 'ovk-render-chip-button', attr: { type: 'button', title: 'Create a subtask linked to this card' } });
+    setIcon(subtaskButton.createSpan({ cls: 'ovk-render-chip-icon' }), 'list-plus');
+    subtaskButton.createSpan({ text: 'Subtask' });
+    subtaskButton.onclick = () => this.openSubtaskModal(file, frontmatter);
     const agentButton = actions.createEl('button', { cls: 'ovk-render-chip-button', attr: { type: 'button', title: 'Open the card-aware agent panel' } });
     setIcon(agentButton.createSpan({ cls: 'ovk-render-chip-icon' }), 'bot');
     agentButton.createSpan({ text: 'Agent' });
@@ -1114,11 +1129,21 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
 
     // — pills: the properties that actually matter, re-rendered clearly —
     const pills = card.createDiv({ cls: 'ovk-render-pills' });
-    const status = asString(frontmatter?.[ISSUE_PROPERTIES.status], 'todo');
+    const status = asString(frontmatter?.[ISSUE_PROPERTIES.status], 'todo') as IssueStatus;
     const statusDef = STATUS_DEFINITIONS.find((definition) => definition.id === status);
-    const statusPill = pills.createDiv({ cls: 'ovk-render-pill' });
+    // The status pill is a button: click it to pick a new status, which writes
+    // `vibe-status` back to the note's frontmatter (the board reads the same field).
+    const statusPill = pills.createEl('button', {
+      cls: 'ovk-render-pill ovk-render-pill-status',
+      attr: { type: 'button', title: 'Change status', 'aria-label': 'Change status' }
+    });
     statusPill.createSpan({ cls: 'ovk-status-dot', attr: { style: `--ovk-status-color: ${statusDef?.color ?? 'var(--interactive-accent)'}` } });
     statusPill.createSpan({ text: statusDef?.label ?? status });
+    setIcon(statusPill.createSpan({ cls: 'ovk-render-pill-caret' }), 'chevron-down');
+    statusPill.onclick = (event) => {
+      event.preventDefault();
+      this.openStatusMenu(event, file, status);
+    };
 
     const priority = asString(frontmatter?.[ISSUE_PROPERTIES.priority], 'none');
     if (priority !== 'none') {
@@ -1167,6 +1192,56 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     }
 
     return card;
+  }
+
+  /**
+   * Popup the status picker for a card and write the chosen `vibe-status` back to its
+   * frontmatter. Same field the board drag/drop and inspector use, so all surfaces
+   * stay in sync; the card re-renders itself off the frontmatter change.
+   */
+  private openStatusMenu(event: MouseEvent, file: TFile, current: IssueStatus): void {
+    const menu = new Menu();
+    for (const definition of STATUS_DEFINITIONS) {
+      menu.addItem((item) => {
+        item.setTitle(definition.label)
+          .setChecked(definition.id === current)
+          .onClick(() => {
+            if (definition.id === current) return;
+            void this.changeStatus(file, definition);
+          });
+      });
+    }
+    menu.showAtMouseEvent(event);
+  }
+
+  private async changeStatus(file: TFile, definition: StatusDefinition): Promise<void> {
+    try {
+      await this.store.update(file, { status: definition.id });
+      new Notice(`Moved ${file.basename} to ${definition.label}.`);
+    } catch (error) {
+      console.error('Obsidian Vibe Kanban could not update the status', error);
+      new Notice('Could not update the status.');
+    }
+  }
+
+  /**
+   * Open the New issue composer pre-wired as a **subtask** of this card: the parent
+   * link is filled in (`vibe-parent: [[this card]]`) and the child inherits the
+   * parent's contexts/workspace/agent so it lands in the same project. Creating it
+   * writes a real child note and opens it — the parent relationship is plain YAML.
+   */
+  private openSubtaskModal(file: TFile, frontmatter: Record<string, unknown> | undefined): void {
+    const defaults: Omit<NewIssueInput, 'title' | 'description' | 'parent'> = {
+      status: 'todo',
+      priority: 'none',
+      tags: [],
+      contexts: asStringList(frontmatter?.[ISSUE_PROPERTIES.contexts]),
+      workspace: asString(frontmatter?.[ISSUE_PROPERTIES.workspace], this.settings.defaultWorkspace),
+      agent: (asString(frontmatter?.[ISSUE_PROPERTIES.agent], this.settings.defaultAgent) || this.settings.defaultAgent) as AgentKind,
+      model: asString(frontmatter?.[ISSUE_PROPERTIES.model], this.settings.defaultModel) || this.settings.defaultModel,
+      effort: (asString(frontmatter?.[ISSUE_PROPERTIES.effort], this.settings.defaultEffort) || this.settings.defaultEffort) as Effort
+    };
+    new NewIssueModal(this, defaults, () => undefined, `[[${file.basename}]]`).open();
   }
 
   isIssueFrontmatter(frontmatter: Record<string, unknown> | undefined): boolean {

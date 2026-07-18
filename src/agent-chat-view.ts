@@ -232,7 +232,14 @@ export class VibeKanbanAgentView extends ItemView {
     }
     const loadedIssue = await this.plugin.store.toIssue(file);
     const localIssue = this.issue?.path === file.path ? this.issue : null;
-    this.issue = preferLocal && localIssue && localIssue.sessions.length > loadedIssue.sessions.length
+    const localSessionStateIsNewer = Boolean(localIssue && (
+      localIssue.sessions.length > loadedIssue.sessions.length ||
+      localIssue.sessions.some((session) => {
+        const cached = loadedIssue.sessions.find((candidate) => candidate.id === session.id);
+        return !cached || session.updated > cached.updated;
+      })
+    ));
+    this.issue = preferLocal && localIssue && localSessionStateIsNewer
       ? localIssue
       : loadedIssue;
     if (!this.activeSessionId || !this.issue.sessions.some((session) => session.id === this.activeSessionId)) {
@@ -941,13 +948,18 @@ export class VibeKanbanAgentView extends ItemView {
     const contextBlock = buildContextBlock(this.collectContextForSend(text));
     if (contextBlock) message = `${contextBlock}\n\n---\n${message}`;
 
-    this.appendUserBubble(text);
-    this.setRunning(true);
     await this.patchActiveSession({
       started: true,
       phase: 'running',
       title: active?.title.startsWith('New agent') ? sessionTitle(text) : active?.title
     });
+    // The first prompt is the transition from the top-of-panel new-agent
+    // composer to the normal conversation layout. Re-render immediately so the
+    // continuation composer lands at the bottom during this very first turn,
+    // not only when the panel is reopened or metadata catches up.
+    await this.render(true);
+    this.appendUserBubble(text);
+    this.setRunning(true);
     if (this.issue?.status === 'todo') {
       const file = this.plugin.app.vault.getAbstractFileByPath(this.issuePath);
       if (file instanceof TFile) void this.plugin.store.update(file, { status: 'in-progress' });

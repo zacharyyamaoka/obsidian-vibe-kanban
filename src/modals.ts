@@ -84,7 +84,10 @@ export class NewIssueModal extends Modal {
   constructor(
     private readonly plugin: ObsidianVibeKanbanPlugin,
     private readonly defaults: IssueDefaults,
-    private readonly onCreated: (file: TFile) => void
+    private readonly onCreated: (file: TFile) => void,
+    /** When set (a `[[wikilink]]`), the composer opens as a subtask of that card:
+     *  the Parent field is pre-filled and the title reads "New subtask". */
+    private readonly parentDefault = ''
   ) {
     super(plugin.app);
   }
@@ -93,7 +96,7 @@ export class NewIssueModal extends Modal {
     const { contentEl } = this;
     contentEl.empty();
     contentEl.addClass('ovk-modal');
-    this.setTitle('New issue');
+    this.setTitle(this.parentDefault ? 'New subtask' : 'New issue');
 
     const intro = contentEl.createEl('p', {
       text: 'This creates a real Markdown note with portable YAML properties.',
@@ -134,7 +137,7 @@ export class NewIssueModal extends Modal {
       ['high', 'High'],
       ['max', 'Max']
     ], this.defaults.effort);
-    const parent = labelledInput(contentEl, 'Parent issue (optional)', '', '[[Parent issue]]');
+    const parent = labelledInput(contentEl, 'Parent issue (optional)', this.parentDefault, '[[Parent issue]]');
 
     const actions = contentEl.createDiv({ cls: 'ovk-modal-actions' });
     const cancel = actions.createEl('button', { text: 'Cancel', cls: 'mod-muted' });
