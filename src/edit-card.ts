@@ -80,6 +80,41 @@ class IssueCardWidget extends WidgetType {
   }
 }
 
+/**
+ * Live Preview twin of the reading-view bottom launcher: a block widget pinned to
+ * the END of the document so the "Start session" bar renders below the note body
+ * (and above the editor's own "Linked mentions" footer), matching Reading view.
+ */
+class LauncherWidget extends WidgetType {
+  constructor(
+    private readonly plugin: ObsidianVibeKanbanPlugin,
+    private readonly filePath: string,
+    private readonly signature: string
+  ) {
+    super();
+  }
+
+  eq(other: LauncherWidget): boolean {
+    return other.filePath === this.filePath && other.signature === this.signature;
+  }
+
+  toDOM(): HTMLElement {
+    const wrap = document.createElement('div');
+    wrap.className = 'ovk-edit-launch';
+    // Atomic, non-editable island so clicks hit the launcher's controls.
+    wrap.contentEditable = 'false';
+    const file = this.plugin.app.vault.getAbstractFileByPath(this.filePath);
+    if (!(file instanceof TFile)) return wrap;
+    const frontmatter = this.plugin.app.metadataCache.getFileCache(file)?.frontmatter as Record<string, unknown> | undefined;
+    wrap.appendChild(this.plugin.buildLauncherBlock(file, frontmatter));
+    return wrap;
+  }
+
+  ignoreEvent(): boolean {
+    return true;
+  }
+}
+
 function buildDecorations(state: EditorState, plugin: ObsidianVibeKanbanPlugin): DecorationSet {
   if (!plugin.settings.renderedCardView) return Decoration.none;
   // Live Preview only — raw Source mode stays plain text (the "View source" escape).
@@ -120,6 +155,16 @@ function buildDecorations(state: EditorState, plugin: ObsidianVibeKanbanPlugin):
       : state.doc.length;
     if (to > from) builder.add(from, to, Decoration.replace({ block: true }));
   }
+
+  // The session launcher, pinned to the very end of the document so it renders at
+  // the bottom of the note — the reading-view twin. Added LAST because the
+  // RangeSetBuilder requires ascending positions and this sits at `doc.length`.
+  const end = state.doc.length;
+  builder.add(end, end, Decoration.widget({
+    widget: new LauncherWidget(plugin, file.path, signature),
+    block: true,
+    side: 1
+  }));
 
   return builder.finish();
 }

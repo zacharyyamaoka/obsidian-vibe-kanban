@@ -1085,6 +1085,81 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
       button.toggleClass('is-active', shown);
     });
     el.prepend(card);
+    // The session launcher lives at the *bottom* of the note (just above the
+    // "Linked mentions" backlinks footer), not inside the top card — Zach's
+    // 3-click flow: new issue → type the context → fire it off from the bottom.
+    this.appendReadingLauncher(el, file);
+  }
+
+  /**
+   * Place the session launcher at the bottom of the reading pane — directly above
+   * the "Linked mentions" backlinks footer (`.mod-footer`) — rather than inside the
+   * top card. The frontmatter post-processor runs while its section subtree is still
+   * DETACHED, so poll with `requestAnimationFrame` until the reading pane's
+   * `.markdown-preview-sizer` is connected, then insert the launcher immediately
+   * before `.mod-footer` if Obsidian has rendered the backlinks panel yet, else
+   * append it (Obsidian appends `.mod-footer` afterwards, which keeps the launcher
+   * above it either way). Re-runs are deduped by removing any prior block first.
+   */
+  private appendReadingLauncher(frontmatterEl: HTMLElement, file: TFile): void {
+    let tries = 0;
+    const start = (): void => {
+      // The section is detached while the post-processor runs, so wait (via
+      // setTimeout — NOT requestAnimationFrame, which Chromium pauses on a hidden
+      // page like an offscreen/background tab) until the reading-view container is
+      // connected. Then observe it: Obsidian rebuilds the preview sizer after the
+      // first paint (backlinks loading, scroll virtualization) and does NOT re-run
+      // this post-processor for the cached section, so a one-shot insertion gets
+      // orphaned. The observer re-inserts the launcher whenever it goes missing.
+      const view = frontmatterEl.closest('.markdown-reading-view') as HTMLElement | null;
+      if (!view || !view.isConnected) {
+        if (tries++ < 40) window.setTimeout(start, 50);
+        return;
+      }
+      this.ensureReadingLauncher(view);
+      if (view.dataset.ovkLauncherHooked === '1') return; // one observer per view
+      view.dataset.ovkLauncherHooked = '1';
+      const observer = new MutationObserver(() => this.ensureReadingLauncher(view));
+      observer.observe(view, { childList: true, subtree: true });
+      this.register(() => observer.disconnect());
+    };
+    window.setTimeout(start, 0);
+  }
+
+  /**
+   * Keep exactly one launcher in a reading view's live sizer, placed just before
+   * the `.mod-footer` "Linked mentions" panel. The note is resolved from the leaf
+   * that owns this view — never captured — because Obsidian reuses one
+   * reading-view element across different notes opened in the same leaf; a
+   * non-issue note simply has any stray launcher removed. Inserting the launcher
+   * is itself a mutation, but the early-return-when-present guard stops the
+   * observer from looping.
+   */
+  private ensureReadingLauncher(view: HTMLElement): void {
+    const sizer = view.querySelector('.markdown-preview-sizer') as HTMLElement | null;
+    if (!sizer || !sizer.isConnected) return;
+    const existing = sizer.querySelector(':scope > .ovk-launch-block');
+    const file = this.fileForReadingView(view);
+    const frontmatter = file
+      ? this.app.metadataCache.getFileCache(file)?.frontmatter as Record<string, unknown> | undefined
+      : undefined;
+    const isIssue = !!file && asString(frontmatter?.[ISSUE_PROPERTIES.marker]).toLowerCase() === ISSUE_MARKER;
+    if (!isIssue) { existing?.remove(); return; }
+    if (existing) return;
+    const block = this.buildLauncherBlock(file, frontmatter);
+    const footer = sizer.querySelector(':scope > .mod-footer');
+    if (footer) sizer.insertBefore(block, footer);
+    else sizer.appendChild(block);
+  }
+
+  /** The note rendered in a given reading-view element, via the markdown leaf that
+   *  owns it. Resolved live so a reused view container never shows a stale file. */
+  private fileForReadingView(view: HTMLElement): TFile | null {
+    for (const leaf of this.app.workspace.getLeavesOfType('markdown')) {
+      const leafView = leaf.view;
+      if (leafView instanceof MarkdownView && leafView.containerEl.contains(view)) return leafView.file ?? null;
+    }
+    return null;
   }
 
   /**

@@ -4,7 +4,6 @@ import {
   BasesView,
   Keymap,
   Notice,
-  Platform,
   type QueryController,
   TFile,
   setIcon
@@ -209,13 +208,14 @@ export class VibeKanbanBasesView extends BasesView {
     // board (Zach: "an expand icon in the right corner … or if I ctrl click on the
     // top bar" — and "when I click the top bar it should open"). Both affordances
     // point at the same base and only appear on an embed; `embedBaseFile()` is null
-    // on the already-full-screen tab. A plain click opens the full board in a new
-    // tab (the host note stays open in its own tab); Ctrl/Cmd-click opens it in a
-    // separate window — the same convention as the expand button below.
+    // on the already-full-screen tab. Two interactions, never a window: a plain
+    // click opens the full board in the SAME tab (reuses this pane, so the back
+    // arrow returns to the note); Ctrl/Cmd-click opens it in a NEW tab — the same
+    // convention as the expand button below.
     const fullBoardBase = this.embedBaseFile();
     if (fullBoardBase) {
       identity.addClass('ovk-identity-expandable');
-      identity.setAttr('title', `Open the full board (${fullBoardBase.basename}) · Ctrl/Cmd-click for a new window`);
+      identity.setAttr('title', `Open the full board (${fullBoardBase.basename}) · Ctrl/Cmd-click for a new tab`);
       identity.addEventListener('click', (event) => {
         event.preventDefault();
         event.stopPropagation();
@@ -236,7 +236,7 @@ export class VibeKanbanBasesView extends BasesView {
     if (fullBoardBase) {
       const expand = controls.createEl('button', {
         cls: 'ovk-icon-button ovk-expand',
-        attr: { type: 'button', 'aria-label': 'Open the full board', title: 'Open the full board (Ctrl/Cmd-click for a new window)' }
+        attr: { type: 'button', 'aria-label': 'Open the full board', title: 'Open the full board (Ctrl/Cmd-click for a new tab)' }
       });
       setIcon(expand, 'maximize-2');
       expand.onclick = (event) => {
@@ -535,15 +535,14 @@ export class VibeKanbanBasesView extends BasesView {
 
   /**
    * Open the full-screen version of an embedded board: its backing `.base` becomes
-   * the whole-pane board. A plain open lands it in a **new tab** in the same window
-   * (`getLeaf('tab')`), so the host note stays open in its own tab and you can switch
-   * straight back to it. Ctrl/Cmd-click opens it in a separate window on desktop
-   * instead (Zach: "open a new tab, not a new window").
+   * the whole-pane board. Two interactions, never a separate window: a plain click
+   * opens it in the **same tab** — `getLeaf(false)` reuses the active leaf in place,
+   * so Obsidian's back arrow returns to the host note. Ctrl/Cmd-click opens it in a
+   * **new tab** — `getLeaf(true)`, host note left open in its own tab. (Zach: "two
+   * interactions — same tab on click, new tab on Ctrl-click; nothing opens a window.")
    */
-  private async openFullBoard(base: TFile, newWindow: boolean): Promise<void> {
-    const leaf = newWindow && Platform.isDesktopApp
-      ? this.plugin.app.workspace.getLeaf('window')
-      : this.plugin.app.workspace.getLeaf('tab');
+  private async openFullBoard(base: TFile, newTab: boolean): Promise<void> {
+    const leaf = this.plugin.app.workspace.getLeaf(newTab);
     await leaf.openFile(base);
     await this.plugin.app.workspace.revealLeaf(leaf);
   }

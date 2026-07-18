@@ -43,6 +43,27 @@
   height: min(74vh, 760px);
 }
 
+/* A Base opened in its own tab is a direct child of Obsidian's full-height
+   \`view-content\`. Let that board own all of the available pane height; the
+   capped rule above remains the deliberate contract for an inline embed. */
+.view-content > .bases-view:has(> .ovk-bases-root) {
+  padding-bottom: 0;
+}
+
+.view-content > .bases-view > .ovk-bases-root {
+  display: flex;
+  height: 100%;
+  min-height: 0;
+  flex-direction: column;
+  margin: 0;
+}
+
+.view-content > .bases-view > .ovk-bases-root > .ovk-board {
+  min-height: 0;
+  height: auto;
+  flex: 1 1 auto;
+}
+
 .ovk-bases-root .ovk-bases-lanes {
   display: grid;
   width: max(100%, var(--ovk-min-board-width, 820px));
