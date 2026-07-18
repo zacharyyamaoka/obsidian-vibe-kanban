@@ -8,7 +8,9 @@ const {
   visibleAgentSessions,
   hasRunningAgentSession,
   isTerminalAgentSessionPhase,
-  shouldMoveIssueToReview
+  shouldMoveIssueToReview,
+  runningSince,
+  formatElapsed
 } = require('../.test-dist/session-registry.cjs');
 
 const id = '11111111-2222-4333-8444-555555555555';
@@ -87,4 +89,31 @@ test('a terminal final turn moves active work to review but never hides another 
   assert.equal(shouldMoveIssueToReview('in-progress', 'done', [finished, live]), false);
   assert.equal(shouldMoveIssueToReview('review', 'done', [finished]), false);
   assert.equal(shouldMoveIssueToReview('done', 'done', [finished]), false);
+});
+
+test('runningSince anchors on the live session, ignoring finished/archived turns', () => {
+  const startedAt = '2026-07-18T01:51:36.617Z';
+  const live = { ...newAgentSession({ id, agent: 'claude-code', model: 'default', effort: 'high', now: startedAt }), phase: 'running', updated: startedAt };
+  const finished = { ...newAgentSession({ id: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', agent: 'claude-code', model: 'default', effort: 'high', now: '2026-07-18T00:00:00.000Z' }), phase: 'done', updated: '2026-07-18T00:10:00.000Z' };
+  // Only the running record counts, and its `updated` (turn start) is the anchor.
+  assert.equal(runningSince([finished, live]), Date.parse(startedAt));
+  assert.equal(runningSince([finished]), null);
+  assert.equal(runningSince([{ ...live, archived: true }]), null);
+  // Falls back to `created`, then to null when neither timestamp parses.
+  assert.equal(runningSince([{ ...live, updated: '' }]), Date.parse(startedAt));
+  assert.equal(runningSince([{ ...live, updated: '', created: '' }]), null);
+});
+
+test('formatElapsed reads like Claude Code, padding only the larger unit', () => {
+  assert.equal(formatElapsed(0), '0s');
+  assert.equal(formatElapsed(9_000), '9s');
+  assert.equal(formatElapsed(59_000), '59s');
+  assert.equal(formatElapsed(60_000), '1m 00s');
+  assert.equal(formatElapsed(11 * 60_000 + 27_000), '11m 27s');
+  assert.equal(formatElapsed(30 * 60_000), '30m 00s');
+  assert.equal(formatElapsed(3_600_000), '1h 00m');
+  assert.equal(formatElapsed(64 * 60_000), '1h 04m');
+  // Clock skew / bad input never throws or shows a negative time.
+  assert.equal(formatElapsed(-5_000), '0s');
+  assert.equal(formatElapsed(Number.NaN), '0s');
 });

@@ -785,7 +785,12 @@ export class VibeKanbanAgentView extends ItemView {
       agentSelect.createEl('option', { value, text: label });
     }
     agentSelect.value = this.composeAgent;
-    agentSelect.onchange = () => { this.composeAgent = agentSelect.value as AgentKind; };
+    // Changing the provider re-clamps the effort into that provider's scale and
+    // rebuilds the slider, so the composer never holds a level the CLI would reject.
+    agentSelect.onchange = () => {
+      this.composeAgent = agentSelect.value as AgentKind;
+      applyEffortScale();
+    };
 
     // the task itself — first line becomes the card title, the rest its brief
     this.composeTaskEl = box.createEl('textarea', {
@@ -801,17 +806,30 @@ export class VibeKanbanAgentView extends ItemView {
     model.value = this.composeModel;
     model.oninput = () => { this.composeModel = model.value; };
 
-    // effort as a slider (Zach: "a natural way to think about effort")
+    // effort as a slider (Zach: "a natural way to think about effort"). The scale is
+    // the current provider's — so a remembered `xhigh`/`ultra` default is a real stop,
+    // not snapped down to a fixed 4-step range.
     const effortWrap = actions.createDiv({ cls: 'ovk-new-effort', attr: { title: 'Effort' } });
     setIcon(effortWrap.createSpan({ cls: 'ovk-new-effort-icon' }), 'gauge');
-    const slider = effortWrap.createEl('input', { cls: 'ovk-new-effort-slider', attr: { type: 'range', min: '0', max: '3', step: '1' } });
-    const startIdx = EFFORT_SCALE.indexOf(this.composeEffort);
-    slider.value = String(startIdx < 0 ? 2 : startIdx);
-    const effortLabel = effortWrap.createSpan({ cls: 'ovk-new-effort-label', text: this.composeEffort });
-    slider.oninput = () => {
-      this.composeEffort = EFFORT_SCALE[Number(slider.value)] ?? 'high';
-      effortLabel.setText(this.composeEffort);
+    const slider = effortWrap.createEl('input', { cls: 'ovk-new-effort-slider', attr: { type: 'range', min: '0', step: '1' } });
+    const effortLabel = effortWrap.createSpan({ cls: 'ovk-new-effort-label' });
+    const applyEffortScale = (): void => {
+      const scale = CHAT_EFFORT_SCALES[this.composeAgent] ?? CHAT_EFFORT_SCALES['claude-code'];
+      // Keep the current effort if the new scale supports it; otherwise clamp to the
+      // nearest valid level (its old index, capped at the scale's top).
+      let idx = scale.indexOf(this.composeEffort);
+      if (idx < 0) idx = Math.min(EFFORT_SCALE.indexOf(this.composeEffort) < 0 ? 2 : EFFORT_SCALE.indexOf(this.composeEffort), scale.length - 1);
+      this.composeEffort = scale[idx];
+      slider.max = String(scale.length - 1);
+      slider.value = String(idx);
+      effortLabel.setText(effortDisplay(this.composeEffort));
     };
+    slider.oninput = () => {
+      const scale = CHAT_EFFORT_SCALES[this.composeAgent] ?? CHAT_EFFORT_SCALES['claude-code'];
+      this.composeEffort = scale[Number(slider.value)] ?? 'high';
+      effortLabel.setText(effortDisplay(this.composeEffort));
+    };
+    applyEffortScale();
 
     // repo / working directory (the second "thing to set"), remembers the last one
     const repo = actions.createEl('input', { cls: 'ovk-new-repo', attr: { type: 'text', placeholder: 'repo · working dir', list: 'ovk-ws-list', title: 'Working directory (optional)' } });

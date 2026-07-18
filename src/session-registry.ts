@@ -146,6 +146,36 @@ export function hasRunningAgentSession(sessions: AgentSessionRecord[]): boolean 
   return sessions.some((session) => !session.archived && session.phase === 'running');
 }
 
+/**
+ * Epoch-ms anchor for "how long has this card been working" — the instant the
+ * live session entered its current running turn. `updated` is stamped exactly
+ * when a session transitions into `running` (dispatch / reconcile) and is not
+ * rewritten while it stays running, so it resets per turn like Claude Code's own
+ * clock. Returns null when nothing is running or the timestamp is unparseable, so
+ * a caller can simply hide the timer.
+ */
+export function runningSince(sessions: AgentSessionRecord[]): number | null {
+  const running = sessions.find((session) => !session.archived && session.phase === 'running');
+  if (!running) return null;
+  const ts = Date.parse(running.updated || running.created);
+  return Number.isFinite(ts) ? ts : null;
+}
+
+/**
+ * A compact elapsed label matching Claude Code's working clock: `9s`, `11m 27s`,
+ * `1h 04m`. Seconds pad to two digits only once minutes are shown; minutes pad
+ * only once hours are shown. Negative/NaN inputs clamp to `0s`.
+ */
+export function formatElapsed(ms: number): string {
+  const totalSeconds = Math.max(0, Math.floor((Number.isFinite(ms) ? ms : 0) / 1000));
+  const seconds = totalSeconds % 60;
+  const minutes = Math.floor(totalSeconds / 60) % 60;
+  const hours = Math.floor(totalSeconds / 3600);
+  if (hours > 0) return `${hours}h ${String(minutes).padStart(2, '0')}m`;
+  if (minutes > 0) return `${minutes}m ${String(seconds).padStart(2, '0')}s`;
+  return `${seconds}s`;
+}
+
 /** Terminal phases need a human decision; `running` is the only active phase. */
 export function isTerminalAgentSessionPhase(phase: AgentSessionPhase): boolean {
   return phase === 'done' || phase === 'error' || phase === 'stopped';

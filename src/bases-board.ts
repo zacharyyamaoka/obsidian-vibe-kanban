@@ -12,7 +12,7 @@ import { agentLabel, setAgentContextProperty, stripWikiSyntax } from './core';
 import { folderFromInFolderFilter } from './board-template';
 import { CardDragManager } from './drag';
 import type ObsidianVibeKanbanPlugin from './main';
-import { hasRunningAgentSession } from './session-registry';
+import { formatElapsed, hasRunningAgentSession, runningSince } from './session-registry';
 import {
   ISSUE_MARKER,
   ISSUE_PROPERTIES,
@@ -97,6 +97,8 @@ export class VibeKanbanBasesView extends BasesView {
   private selectedPath: string | null = null;
   private renderVersion = 0;
   private resizeObserver: ResizeObserver | null = null;
+  /** Ticks the "Working 11m 27s" clocks in place; only alive while a card runs. */
+  private tickHandle: number | null = null;
 
   constructor(
     controller: QueryController,
@@ -115,6 +117,7 @@ export class VibeKanbanBasesView extends BasesView {
   onunload(): void {
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
+    this.stopTick();
     this.root.empty();
   }
 
@@ -179,12 +182,45 @@ export class VibeKanbanBasesView extends BasesView {
         cls: 'ovk-base-config-hint',
         text: 'Choose a note property under View options → Status property to create board columns.'
       });
+      this.syncTick();
       return;
     }
 
     const lanes = canvas.createDiv({ cls: 'ovk-lanes ovk-bases-lanes' });
     for (const column of columns) {
       this.renderColumn(lanes, column, boardEntries, statusProperty, orderProperty);
+    }
+    this.syncTick();
+  }
+
+  /** Run the shared clock only while at least one card is live; stop it otherwise. */
+  private syncTick(): void {
+    if (this.root.querySelector('.ovk-card-elapsed')) {
+      this.updateElapsed();
+      if (this.tickHandle === null) this.tickHandle = window.setInterval(() => this.updateElapsed(), 1000);
+    } else {
+      this.stopTick();
+    }
+  }
+
+  /** Advance every live clock in place — plain text writes, no card rebuild. */
+  private updateElapsed(): void {
+    const clocks = this.root.querySelectorAll<HTMLElement>('.ovk-card-elapsed');
+    if (!clocks.length) {
+      this.stopTick();
+      return;
+    }
+    const now = Date.now();
+    clocks.forEach((clock) => {
+      const since = Number(clock.dataset.since);
+      if (Number.isFinite(since)) clock.textContent = formatElapsed(now - since);
+    });
+  }
+
+  private stopTick(): void {
+    if (this.tickHandle !== null) {
+      window.clearInterval(this.tickHandle);
+      this.tickHandle = null;
     }
   }
 
@@ -347,7 +383,16 @@ export class VibeKanbanBasesView extends BasesView {
     if (running) {
       const activity = top.createSpan({ cls: 'ovk-card-activity', attr: { title: 'Agent is working in the background' } });
       setIcon(activity.createSpan({ cls: 'ovk-live-spinner' }), 'loader-circle');
-      activity.createSpan({ text: 'Working' });
+      activity.createSpan({ cls: 'ovk-card-activity-label', text: 'Working' });
+      // A live elapsed clock ("has it been grinding for way too long?"). The board
+      // renders once per data update; this span carries its start epoch so a single
+      // shared 1s tick can advance the text without rebuilding any cards.
+      const since = runningSince(issue.sessions);
+      if (since !== null) {
+        const clock = activity.createSpan({ cls: 'ovk-card-elapsed', text: formatElapsed(Date.now() - since) });
+        clock.dataset.since = String(since);
+        clock.setAttr('aria-label', 'Time spent working');
+      }
     }
     card.createDiv({ cls: 'ovk-card-title', text: issue.basename });
     const description = issue.description || issue.excerpt;

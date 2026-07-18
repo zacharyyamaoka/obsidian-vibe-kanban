@@ -196,3 +196,39 @@ test('defaultAgentContextBody spells out the status protocol and AI Response for
   assert.ok(body.includes('vibe-description'));
   assert.ok(body.includes('vibe-preview'));
 });
+
+test('nextSessionDefaults remembers a newly chosen agent/model/effort ("last model set")', () => {
+  const current = { defaultAgent: 'claude-code', defaultModel: 'default', defaultEffort: 'high' };
+  const result = core.nextSessionDefaults(current, { agent: 'codex', model: 'gpt-5.6-sol', effort: 'ultra' });
+  assert.equal(result.changed, true);
+  assert.deepEqual(result.defaults, { defaultAgent: 'codex', defaultModel: 'gpt-5.6-sol', defaultEffort: 'ultra' });
+  // Pure: the caller's object is not mutated.
+  assert.deepEqual(current, { defaultAgent: 'claude-code', defaultModel: 'default', defaultEffort: 'high' });
+});
+
+test('nextSessionDefaults reports no change when the choice already matches the defaults', () => {
+  const current = { defaultAgent: 'claude-code', defaultModel: 'Opus 4.8', defaultEffort: 'xhigh' };
+  const result = core.nextSessionDefaults(current, { agent: 'claude-code', model: 'Opus 4.8', effort: 'xhigh' });
+  assert.equal(result.changed, false);
+  assert.deepEqual(result.defaults, current);
+});
+
+test('nextSessionDefaults never records the "default" model sentinel or a blank model', () => {
+  const current = { defaultAgent: 'claude-code', defaultModel: 'Opus 4.8', defaultEffort: 'high' };
+  // Explicitly picking "Default" keeps following the remembered concrete model.
+  assert.equal(core.nextSessionDefaults(current, { model: 'default' }).changed, false);
+  assert.equal(core.nextSessionDefaults(current, { model: 'Default' }).changed, false);
+  assert.equal(core.nextSessionDefaults(current, { model: '   ' }).changed, false);
+  assert.equal(core.nextSessionDefaults(current, { model: '' }).changed, false);
+  assert.equal(core.nextSessionDefaults(current, { model: 'default' }).defaults.defaultModel, 'Opus 4.8');
+});
+
+test('nextSessionDefaults folds each field independently', () => {
+  const current = { defaultAgent: 'claude-code', defaultModel: 'default', defaultEffort: 'high' };
+  const onlyEffort = core.nextSessionDefaults(current, { effort: 'max' });
+  assert.equal(onlyEffort.changed, true);
+  assert.deepEqual(onlyEffort.defaults, { defaultAgent: 'claude-code', defaultModel: 'default', defaultEffort: 'max' });
+  const onlyModel = core.nextSessionDefaults(current, { model: 'Sonnet 5' });
+  assert.equal(onlyModel.defaults.defaultModel, 'Sonnet 5');
+  assert.equal(onlyModel.defaults.defaultAgent, 'claude-code');
+});

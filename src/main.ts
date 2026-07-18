@@ -9,7 +9,7 @@ import { inlineBoardEmbed, inlineBoardInsertion, joinVaultPath, parentFolder, re
 import { discoverProjects, type ProjectRef } from './projects';
 import { hasRunningAgentSession, readAgentSessions, replaceAgentSession, shouldMoveIssueToReview, type AgentSessionPhase, type AgentSessionRecord } from './session-registry';
 import type { EditorView } from '@codemirror/view';
-import { agentLabel, asString, asStringList, buildIssuePrompt, defaultAgentContextBody, setAgentContextProperty, isAiChatLink, priorityLabel, stripWikiSyntax } from './core';
+import { agentLabel, asString, asStringList, buildIssuePrompt, defaultAgentContextBody, setAgentContextProperty, isAiChatLink, nextSessionDefaults, priorityLabel, stripWikiSyntax, type SessionDefaultChoice } from './core';
 import { issueCardEditorExtension, refreshCardEffect } from './edit-card';
 import { IssueStore } from './issue-store';
 import { TranscriptStore } from './transcript-store';
@@ -396,24 +396,20 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
    * choosing "Default" keeps a card following the configured default instead of
    * clobbering a previously remembered concrete model.
    */
-  async rememberSessionDefaults(next: { agent?: AgentKind; model?: string; effort?: Effort }): Promise<void> {
-    let changed = false;
-    if (next.agent && next.agent !== this.settings.defaultAgent) {
-      this.settings.defaultAgent = next.agent;
-      changed = true;
-    }
-    if (next.model != null) {
-      const model = next.model.trim();
-      if (model && model.toLowerCase() !== 'default' && model !== this.settings.defaultModel) {
-        this.settings.defaultModel = model;
-        changed = true;
-      }
-    }
-    if (next.effort && next.effort !== this.settings.defaultEffort) {
-      this.settings.defaultEffort = next.effort;
-      changed = true;
-    }
-    if (changed) await this.saveSettings();
+  async rememberSessionDefaults(next: SessionDefaultChoice): Promise<void> {
+    const { defaults, changed } = nextSessionDefaults(
+      {
+        defaultAgent: this.settings.defaultAgent,
+        defaultModel: this.settings.defaultModel,
+        defaultEffort: this.settings.defaultEffort
+      },
+      next
+    );
+    if (!changed) return;
+    this.settings.defaultAgent = defaults.defaultAgent;
+    this.settings.defaultModel = defaults.defaultModel;
+    this.settings.defaultEffort = defaults.defaultEffort;
+    await this.saveSettings();
   }
 
   /** Read the durable state of a detached Claude turn, if this card has one. */

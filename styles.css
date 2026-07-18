@@ -539,6 +539,14 @@
   font-weight: 600;
 }
 
+/* The live "Working" clock: dimmer than the label, monospaced digits so the width
+   doesn't jitter as it ticks (Claude Code's own working-timer treatment). */
+.ovk-card-elapsed {
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.75;
+}
+
 .ovk-live-spinner {
   display: inline-flex;
   flex: none;

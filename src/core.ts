@@ -1,12 +1,60 @@
 import {
   ACTIVE_STATUSES,
+  type AgentKind,
   type BoardFilter,
+  type Effort,
   type IssueData,
   type IssuePriority,
   type IssueStatus,
   ISSUE_PROPERTIES,
   STATUS_DEFINITIONS
 } from './types';
+
+/** The remembered board-wide run defaults (a subset of the plugin settings). */
+export interface RememberedDefaults {
+  defaultAgent: AgentKind;
+  defaultModel: string;
+  defaultEffort: Effort;
+}
+
+/** A just-chosen run configuration to fold into the remembered defaults. */
+export interface SessionDefaultChoice {
+  agent?: AgentKind;
+  model?: string;
+  effort?: Effort;
+}
+
+/**
+ * Fold a just-chosen agent / model / effort into the remembered board defaults —
+ * the pure core of "use the last model set by default". Returns the new default
+ * triple and whether anything actually changed (so the caller only persists on a
+ * real change). Never records the `default` model sentinel: explicitly choosing
+ * "Default" keeps a card following the configured default rather than clobbering a
+ * previously remembered concrete model. An empty/whitespace model is ignored too.
+ */
+export function nextSessionDefaults(
+  current: RememberedDefaults,
+  choice: SessionDefaultChoice
+): { defaults: RememberedDefaults; changed: boolean } {
+  const defaults: RememberedDefaults = { ...current };
+  let changed = false;
+  if (choice.agent && choice.agent !== defaults.defaultAgent) {
+    defaults.defaultAgent = choice.agent;
+    changed = true;
+  }
+  if (choice.model != null) {
+    const model = choice.model.trim();
+    if (model && model.toLowerCase() !== 'default' && model !== defaults.defaultModel) {
+      defaults.defaultModel = model;
+      changed = true;
+    }
+  }
+  if (choice.effort && choice.effort !== defaults.defaultEffort) {
+    defaults.defaultEffort = choice.effort;
+    changed = true;
+  }
+  return { defaults, changed };
+}
 
 const statuses = new Set(STATUS_DEFINITIONS.map((status) => status.id));
 const priorities = new Set<IssuePriority>(['none', 'urgent', 'high', 'medium', 'low']);
