@@ -97,7 +97,7 @@ export class ObsidianVibeKanbanSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('Worktree root')
-      .setDesc('Optional absolute parent directory for isolated card worktrees. Empty uses a conservative repository-local .vibe-kanban folder.')
+      .setDesc('Optional existing absolute parent directory for isolated card worktrees. Empty creates each worktree as a sibling beside the repository.')
       .addText((text) => text.setPlaceholder('Automatic').setValue(this.plugin.settings.worktreeRoot).onChange(async (value) => {
         this.plugin.settings.worktreeRoot = value.trim();
         await this.plugin.saveSettings();

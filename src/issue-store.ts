@@ -110,6 +110,11 @@ export class IssueStore {
       blockedBy: asStringList(propertyValue(frontmatter, ISSUE_PROPERTIES.blockedBy)),
       blocks: asStringList(propertyValue(frontmatter, ISSUE_PROPERTIES.blocks)),
       duplicates: asStringList(propertyValue(frontmatter, ISSUE_PROPERTIES.duplicates)),
+      duplicateOf: asStringList(propertyValue(frontmatter, ISSUE_PROPERTIES.duplicateOf)),
+      duplicatedBy: asStringList(propertyValue(frontmatter, ISSUE_PROPERTIES.duplicatedBy)),
+      blocked: asBoolean(propertyValue(frontmatter, ISSUE_PROPERTIES.blocked)),
+      blockedCount: Number(propertyValue(frontmatter, ISSUE_PROPERTIES.blockedCount)) || 0,
+      archived: asBoolean(propertyValue(frontmatter, ISSUE_PROPERTIES.archived)),
       description: asString(propertyValue(frontmatter, ISSUE_PROPERTIES.description)),
       excerpt: firstNonEmptyLine(markdown),
       preview: this.resolvePreview(file, cache, frontmatter),
@@ -208,6 +213,11 @@ export class IssueStore {
       frontmatter[ISSUE_PROPERTIES.blockedBy] ??= [];
       frontmatter[ISSUE_PROPERTIES.blocks] ??= [];
       frontmatter[ISSUE_PROPERTIES.duplicates] ??= [];
+      frontmatter[ISSUE_PROPERTIES.duplicateOf] ??= [];
+      frontmatter[ISSUE_PROPERTIES.duplicatedBy] ??= [];
+      frontmatter[ISSUE_PROPERTIES.blocked] ??= false;
+      frontmatter[ISSUE_PROPERTIES.blockedCount] ??= 0;
+      frontmatter[ISSUE_PROPERTIES.archived] ??= false;
       frontmatter[ISSUE_PROPERTIES.created] ??= now();
       frontmatter[ISSUE_PROPERTIES.modified] = now();
     });
@@ -217,7 +227,7 @@ export class IssueStore {
     }
   }
 
-  async update(file: TFile, patch: Partial<Pick<IssueData, 'status' | 'priority' | 'order' | 'contexts' | 'workspace' | 'agent' | 'model' | 'effort' | 'session' | 'sessions' | 'branch' | 'repository' | 'targetBranch' | 'worktree' | 'pullRequest' | 'pullRequestState' | 'profile' | 'needsAttention' | 'attentionReason' | 'attentionDetail' | 'parent' | 'related' | 'blockedBy' | 'blocks' | 'duplicates'>>): Promise<void> {
+  async update(file: TFile, patch: Partial<Pick<IssueData, 'status' | 'priority' | 'order' | 'contexts' | 'workspace' | 'agent' | 'model' | 'effort' | 'session' | 'sessions' | 'branch' | 'repository' | 'targetBranch' | 'worktree' | 'pullRequest' | 'pullRequestState' | 'profile' | 'needsAttention' | 'attentionReason' | 'attentionDetail' | 'parent' | 'related' | 'blockedBy' | 'blocks' | 'duplicates' | 'duplicateOf' | 'duplicatedBy' | 'blocked' | 'blockedCount' | 'archived'>>): Promise<void> {
     await this.app.fileManager.processFrontMatter(file, (frontmatter) => {
       for (const [key, value] of Object.entries(patch)) {
         const property = ISSUE_PROPERTIES[key as keyof typeof ISSUE_PROPERTIES];
@@ -287,6 +297,11 @@ export class IssueStore {
       `${ISSUE_PROPERTIES.blockedBy}: []`,
       `${ISSUE_PROPERTIES.blocks}: []`,
       `${ISSUE_PROPERTIES.duplicates}: []`,
+      `${ISSUE_PROPERTIES.duplicateOf}: []`,
+      `${ISSUE_PROPERTIES.duplicatedBy}: []`,
+      `${ISSUE_PROPERTIES.blocked}: false`,
+      `${ISSUE_PROPERTIES.blockedCount}: 0`,
+      `${ISSUE_PROPERTIES.archived}: false`,
       // Left blank on purpose: the card falls back to the note body until you or
       // an agent curates a short `vibe-description`. The full text lives in the body.
       `${ISSUE_PROPERTIES.description}: ''`,

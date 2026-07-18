@@ -6,6 +6,24 @@ import type { AgentKind, Effort } from './types';
  * durable, YAML-native session index rendered as tabs and history in the dock.
  */
 export type AgentSessionPhase = 'idle' | 'running' | 'done' | 'error' | 'stopped';
+export type AgentRunnerOwner = 'foreground' | 'detached';
+
+/**
+ * Durable facts about the process/provider behind a session. The card UUID stays
+ * the transcript key; `providerSessionId` stores a different native identity such
+ * as a Codex thread id. Foreground ownership is deliberately explicit because an
+ * Obsidian restart ends that active process even when the provider thread remains
+ * resumable for the next turn.
+ */
+export interface AgentRunnerMetadata {
+  owner: AgentRunnerOwner;
+  providerSessionId?: string;
+  resolvedModel?: string;
+  pid?: number;
+  startedAt?: string;
+  updated: string;
+  resumed?: boolean;
+}
 
 export interface AgentSessionRecord {
   id: string;
@@ -19,6 +37,7 @@ export interface AgentSessionRecord {
   created: string;
   updated: string;
   archived?: boolean;
+  runner?: AgentRunnerMetadata;
 }
 
 export interface SessionDefaults {
@@ -32,6 +51,7 @@ const SESSION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]
 const PHASES = new Set<AgentSessionPhase>(['idle', 'running', 'done', 'error', 'stopped']);
 const AGENTS = new Set<AgentKind>(['claude-code', 'codex', 'manual']);
 const EFFORTS = new Set<Effort>(['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+const RUNNER_OWNERS = new Set<AgentRunnerOwner>(['foreground', 'detached']);
 
 function text(value: unknown, fallback = ''): string {
   return typeof value === 'string' ? value.trim() : fallback;
@@ -50,6 +70,27 @@ function effort(value: unknown, fallback: Effort): Effort {
 function phase(value: unknown): AgentSessionPhase {
   const candidate = text(value);
   return PHASES.has(candidate as AgentSessionPhase) ? candidate as AgentSessionPhase : 'idle';
+}
+
+function runner(value: unknown): AgentRunnerMetadata | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const row = value as Record<string, unknown>;
+  const owner = text(row.owner) as AgentRunnerOwner;
+  if (!RUNNER_OWNERS.has(owner)) return undefined;
+  const providerSessionId = text(row.providerSessionId);
+  const resolvedModel = text(row.resolvedModel);
+  const startedAt = text(row.startedAt);
+  const updated = text(row.updated);
+  const pid = typeof row.pid === 'number' && Number.isInteger(row.pid) && row.pid > 0 ? row.pid : undefined;
+  return {
+    owner,
+    ...(providerSessionId ? { providerSessionId } : {}),
+    ...(resolvedModel ? { resolvedModel } : {}),
+    ...(pid ? { pid } : {}),
+    ...(startedAt ? { startedAt } : {}),
+    updated,
+    ...(typeof row.resumed === 'boolean' ? { resumed: row.resumed } : {})
+  };
 }
 
 export function isAgentSessionId(value: unknown): value is string {
@@ -77,6 +118,7 @@ export function readAgentSessions(value: unknown, defaults: SessionDefaults): Ag
     const id = text(row.id);
     if (!isAgentSessionId(id) || seen.has(id)) continue;
     seen.add(id);
+    const parsedRunner = runner(row.runner);
     records.push({
       id,
       title: sessionTitle(text(row.title), 'New agent'),
@@ -89,7 +131,8 @@ export function readAgentSessions(value: unknown, defaults: SessionDefaults): Ag
       phase: phase(row.phase),
       created: text(row.created),
       updated: text(row.updated),
-      archived: row.archived === true
+      archived: row.archived === true,
+      ...(parsedRunner ? { runner: parsedRunner } : {})
     });
   }
   if (!records.length && isAgentSessionId(defaults.session)) {
@@ -135,6 +178,113 @@ export function replaceAgentSession(
   patch: Partial<Omit<AgentSessionRecord, 'id'>>
 ): AgentSessionRecord[] {
   return sessions.map((session) => session.id === id ? { ...session, ...patch } : session);
+}
+
+/** Rename metadata only; blank input leaves the current title intact. */
+export function renameAgentSession(
+  sessions: AgentSessionRecord[],
+  id: string,
+  title: string,
+  now: string
+): AgentSessionRecord[] {
+  const current = sessions.find((session) => session.id === id);
+  if (!current) return sessions;
+  const nextTitle = sessionTitle(title, current.title);
+  if (nextTitle === current.title) return sessions;
+  return replaceAgentSession(sessions, id, { title: nextTitle, updated: now });
+}
+
+/** Running sessions stay visible; archive is allowed only after they settle. */
+export function setAgentSessionArchived(
+  sessions: AgentSessionRecord[],
+  id: string,
+  archived: boolean,
+  now: string
+): AgentSessionRecord[] {
+  const current = sessions.find((session) => session.id === id);
+  if (!current || (archived && current.phase === 'running') || !!current.archived === archived) return sessions;
+  return replaceAgentSession(sessions, id, { archived, updated: now });
+}
+
+/**
+ * Remove only the card's registry row. Transcript deletion is intentionally a
+ * separate confirmed operation owned by the transcript store/UI.
+ */
+export function deleteAgentSession(sessions: AgentSessionRecord[], id: string): AgentSessionRecord[] {
+  const current = sessions.find((session) => session.id === id);
+  if (!current || current.phase === 'running') return sessions;
+  return sessions.filter((session) => session.id !== id);
+}
+
+/** Pick a visible replacement after archive/delete without inventing a session. */
+export function selectedAgentSessionId(sessions: AgentSessionRecord[], preferred = ''): string {
+  const visible = visibleAgentSessions(sessions);
+  if (visible.some((session) => session.id === preferred)) return preferred;
+  return visible[0]?.id ?? '';
+}
+
+export interface AgentRunnerObservation {
+  phase: 'starting' | 'running' | 'done' | 'error' | 'stopped';
+  pid?: number;
+  providerSessionId?: string;
+  resolvedModel?: string;
+  updated?: string;
+}
+
+export type AgentSessionRestartDisposition =
+  | 'none'
+  | 'reattach'
+  | 'settle'
+  | 'stop-foreground'
+  | 'missing-detached'
+  | 'inspect-legacy';
+
+/** Classify restart behavior without pretending a foreground child survived. */
+export function agentSessionRestartDisposition(
+  session: AgentSessionRecord,
+  observation?: AgentRunnerObservation | null
+): AgentSessionRestartDisposition {
+  if (session.phase !== 'running') return 'none';
+  if (!session.runner) return 'inspect-legacy';
+  if (session.runner.owner === 'foreground') return 'stop-foreground';
+  if (!observation) return 'missing-detached';
+  return observation.phase === 'starting' || observation.phase === 'running' ? 'reattach' : 'settle';
+}
+
+/**
+ * Apply only outcomes established by durable evidence. Missing detached or legacy
+ * runs remain unchanged for the host to inspect; foreground runs become stopped.
+ */
+export function reconcileAgentSessionAfterRestart(
+  session: AgentSessionRecord,
+  observation: AgentRunnerObservation | null | undefined,
+  now: string
+): AgentSessionRecord {
+  const disposition = agentSessionRestartDisposition(session, observation);
+  if (disposition === 'stop-foreground') {
+    return {
+      ...session,
+      phase: 'stopped',
+      updated: now,
+      runner: session.runner ? { ...session.runner, updated: now } : session.runner
+    };
+  }
+  if ((disposition === 'reattach' || disposition === 'settle') && observation) {
+    const nextPhase: AgentSessionPhase = observation.phase === 'starting' ? 'running' : observation.phase;
+    return {
+      ...session,
+      phase: nextPhase,
+      updated: observation.updated || now,
+      runner: session.runner ? {
+        ...session.runner,
+        ...(observation.pid ? { pid: observation.pid } : {}),
+        ...(observation.providerSessionId ? { providerSessionId: observation.providerSessionId } : {}),
+        ...(observation.resolvedModel ? { resolvedModel: observation.resolvedModel } : {}),
+        updated: observation.updated || now
+      } : session.runner
+    };
+  }
+  return session;
 }
 
 export function visibleAgentSessions(sessions: AgentSessionRecord[]): AgentSessionRecord[] {

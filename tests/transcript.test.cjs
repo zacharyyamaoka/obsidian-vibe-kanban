@@ -4,6 +4,17 @@ const fsp = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const t = require('../.test-dist/transcript-store.cjs');
+
+test('completed assistant text drives restart-safe question attention', () => {
+  const model = t.reduceTranscript('session', 'issue.md', [
+    { type: 'entry', mode: 'merge', entry: { id: 'a', kind: 'assistant', title: 'Agent', content: 'Implemented it.', status: 'complete' } },
+    { type: 'entry', mode: 'merge', entry: { id: 'b', kind: 'assistant', title: 'Agent', content: 'Which target should I use?', status: 'complete' } }
+  ]);
+  assert.equal(t.lastAssistantText(model), 'Which target should I use?');
+  assert.equal(t.transcriptEndsWithQuestion(model), true);
+  model.items.at(-1).entry.content = 'Ready for review.';
+  assert.equal(t.transcriptEndsWithQuestion(model), false);
+});
 const { ClaudeBridge } = require('../.test-dist/agent-bridge.cjs');
 
 const SID = '4b3f1a2c-9d8e-4f7a-8b6c-1a2b3c4d5e6f';

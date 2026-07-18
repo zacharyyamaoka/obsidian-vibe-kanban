@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { ClaudeBridge, claudeCommand, subscriptionEnv, buildSelfHealPrompt } = require('../.test-dist/agent-bridge.cjs');
+const { ClaudeBridge, claudeCommand, normalizeClaudeModel, normalizeRunnerModel, subscriptionEnv, buildSelfHealPrompt } = require('../.test-dist/agent-bridge.cjs');
 
 test('the self-heal prompt names the event, the bridge file, and the fix steps', () => {
   const prompt = buildSelfHealPrompt('turn_summary', { type: 'turn_summary', text: 'hi' });
@@ -56,7 +56,9 @@ function fakeSpawn(lines) {
     on(ev, cb) { (listeners[ev] || (listeners[ev] = [])).push(cb); },
     kill() {}
   };
-  const spawn = () => {
+  const spawn = (command, args) => {
+    child._command = command;
+    child._args = args;
     queueMicrotask(() => {
       for (const cb of listeners.data) cb(lines.join('\n') + '\n');
     });
@@ -72,6 +74,48 @@ test('claudeCommand uses --session-id first, --resume after, no API key flags', 
   const later = claudeCommand(SID, true, 'high');
   assert.deepEqual(later.slice(-2), ['--resume', SID]);
   assert.ok(!first.join(' ').match(/api[_-]?key/i));
+});
+
+test('runner model handling forwards explicit slugs and omits the default sentinel', () => {
+  assert.equal(normalizeRunnerModel('  claude-opus-4-6  '), 'claude-opus-4-6');
+  assert.equal(normalizeRunnerModel('default'), undefined);
+  assert.equal(normalizeRunnerModel(' DEFAULT '), undefined);
+  assert.equal(normalizeRunnerModel('  '), undefined);
+  assert.equal(normalizeClaudeModel('Opus 4.8'), 'opus');
+  assert.equal(normalizeClaudeModel('Sonnet 5'), 'sonnet');
+  assert.equal(normalizeClaudeModel('Haiku 4.5'), 'haiku');
+  assert.equal(normalizeClaudeModel('Fable 5'), 'fable');
+  assert.equal(normalizeClaudeModel('claude-opus-4-6'), 'claude-opus-4-6');
+
+  const explicit = claudeCommand(SID, false, 'high', 'bypass', 'claude-opus-4-6');
+  assert.deepEqual(explicit.slice(explicit.indexOf('--model'), explicit.indexOf('--model') + 2), ['--model', 'claude-opus-4-6']);
+  assert.deepEqual(explicit.slice(-2), ['--session-id', SID]);
+
+  const friendly = claudeCommand(SID, false, 'high', 'bypass', 'Opus 4.8');
+  assert.deepEqual(friendly.slice(friendly.indexOf('--model'), friendly.indexOf('--model') + 2), ['--model', 'opus']);
+
+  for (const selected of [undefined, '', 'default']) {
+    const command = claudeCommand(SID, false, 'high', 'bypass', selected);
+    assert.equal(command.includes('--model'), false, `${String(selected)} should let Claude resolve its configured default`);
+  }
+});
+
+test('ClaudeBridge forwards its selected model and reports provider-native identity', async () => {
+  const events = [];
+  const { spawn, child } = fakeSpawn([
+    JSON.stringify({ type: 'system', session_id: SID, model: 'claude-opus-4-6' }),
+    JSON.stringify({ type: 'result', session_id: SID, is_error: false })
+  ]);
+  const bridge = new ClaudeBridge({ spawn, cwd: '/repo', sessionId: SID, hasHistory: false, model: 'claude-opus-4-6', emit: (event) => events.push(event) });
+  bridge.sendPrompt('use the selected model', 'high');
+  await new Promise((resolve) => setTimeout(resolve, 20));
+
+  assert.equal(child._command, 'claude');
+  assert.deepEqual(child._args.slice(child._args.indexOf('--model'), child._args.indexOf('--model') + 2), ['--model', 'claude-opus-4-6']);
+  const session = events.find((event) => event.type === 'session');
+  assert.equal(session.provider, 'claude-code');
+  assert.equal(session.providerSessionId, SID);
+  assert.equal(session.resumed, false);
 });
 
 test('claudeCommand defaults to bypass mode (no approval prompt tool)', () => {

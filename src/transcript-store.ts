@@ -106,6 +106,21 @@ export function reduceTranscript(session: string, issuePath: string, events: Tra
   return model;
 }
 
+/** Last completed assistant response, usable by restart reconciliation without a live chat DOM. */
+export function lastAssistantText(model: TranscriptModel | null | undefined): string {
+  for (let index = (model?.items.length ?? 0) - 1; index >= 0; index -= 1) {
+    const item = model?.items[index];
+    if (item?.kind === 'entry' && item.entry.kind === 'assistant' && item.entry.status === 'complete') {
+      return item.entry.content ?? '';
+    }
+  }
+  return '';
+}
+
+export function transcriptEndsWithQuestion(model: TranscriptModel | null | undefined): boolean {
+  return /(?:\?|please (?:choose|confirm|tell me|provide)|let me know)\s*$/i.test(lastAssistantText(model).trim());
+}
+
 /** The tiny slice of Obsidian's DataAdapter the store needs — injected so the
  *  store stays obsidian-free and node-testable. */
 export interface TranscriptFileAdapter {

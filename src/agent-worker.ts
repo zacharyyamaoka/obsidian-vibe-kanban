@@ -1,5 +1,5 @@
 /**
- * Detached owner of one Claude Code turn.
+ * Detached owner of one Claude Code or Codex turn.
  *
  * This process intentionally has no Obsidian dependency. The plugin writes a
  * short-lived job descriptor, starts this worker in its own process group, and can
@@ -7,9 +7,10 @@
  * bridge event into the same transcript JSON consumed by the panel.
  */
 
-import { ClaudeBridge, subscriptionEnv, type BridgeEvent, type SpawnLike } from './agent-bridge';
+import { ClaudeBridge, subscriptionEnv, type AgentBridge, type BridgeEvent, type SpawnLike } from './agent-bridge';
+import { CodexBridge } from './codex-bridge';
 import { applyTranscriptEvent, emptyModel, type TranscriptEvent, type TranscriptModel } from './transcript-store';
-import { isBackgroundFollowUpQueue, type BackgroundNativeEvent, type BackgroundQueuedMessage, type BackgroundRunJob, type BackgroundRunPhase, type BackgroundRunState } from './agent-background';
+import { isBackgroundFollowUpQueue, listBackgroundQueuedMessages, type BackgroundNativeEvent, type BackgroundQueuedMessage, type BackgroundRunJob, type BackgroundRunPhase, type BackgroundRunState } from './agent-background';
 
 declare const module: unknown;
 declare const require: {
@@ -92,7 +93,7 @@ function claimQueuedMessages(queuePath: string, session: string, issuePath: stri
   try {
     const parsed = JSON.parse(fs.readFileSync(claimedPath, 'utf8')) as unknown;
     if (!isBackgroundFollowUpQueue(parsed) || parsed.session !== session || parsed.issuePath !== issuePath) return [];
-    return parsed.messages;
+    return listBackgroundQueuedMessages(parsed);
   } catch {
     return [];
   } finally {
@@ -109,16 +110,22 @@ export async function runBackgroundAgent(job: BackgroundRunJob): Promise<void> {
   let finished = false;
   let stopRequested = false;
   let stopRecorded = false;
-  let bridge: ClaudeBridge | null = null;
+  let bridge: AgentBridge | null = null;
+  const provider = job.provider ?? 'claude-code';
   const run: BackgroundRunState = {
     version: 1,
     session: job.session,
     issuePath: job.issuePath,
     phase: 'starting',
     pid: process.pid,
+    owner: 'detached',
+    provider,
+    providerSessionId: job.providerSessionId ?? (provider === 'claude-code' ? job.session : undefined),
+    requestedModel: job.model,
     updated: now()
   };
   let nativeSequence = 0;
+  let approvalTimer: ReturnType<typeof setInterval> | null = null;
 
   const persistTranscript = (): void => {
     transcript.updated = now();
@@ -150,15 +157,18 @@ export async function runBackgroundAgent(job: BackgroundRunJob): Promise<void> {
     finished = true;
     run.phase = phase;
     run.error = error;
+    delete run.pendingApproval;
+    if (approvalTimer) clearInterval(approvalTimer);
+    approvalTimer = null;
     persistRun();
     process.exitCode = phase === 'error' ? 1 : 0;
   };
   const fail = (reason: unknown): void => {
     const message = reason instanceof Error ? reason.message : String(reason);
     if (!finished) {
-      record({ type: 'system', text: `Background Claude turn failed: ${message}`, level: 'error' });
+      record({ type: 'system', text: `Background ${provider === 'codex' ? 'Codex' : 'Claude'} turn failed: ${message}`, level: 'error' });
       record({ type: 'phase', phase: 'error' });
-      bridge?.close();
+      (bridge as AgentBridge | null)?.close();
       finish('error', message);
     }
   };
@@ -167,7 +177,7 @@ export async function runBackgroundAgent(job: BackgroundRunJob): Promise<void> {
     stopRequested = true;
     if (!stopRecorded) {
       stopRecorded = true;
-      record({ type: 'system', text: 'Background Claude turn stopped by the user.', level: 'system' });
+      record({ type: 'system', text: `Background ${provider === 'codex' ? 'Codex' : 'Claude'} turn stopped by the user.`, level: 'system' });
     }
     if (bridge) {
       bridge.interrupt();
@@ -181,6 +191,25 @@ export async function runBackgroundAgent(job: BackgroundRunJob): Promise<void> {
   process.on('uncaughtException', fail);
   process.on('unhandledRejection', fail);
 
+  const pollApprovalDecision = (): void => {
+    if (!job.decisionPath || !run.pendingApproval || !bridge) return;
+    try {
+      const decision = JSON.parse(fs.readFileSync(job.decisionPath, 'utf8')) as {
+        session?: string;
+        requestId?: string;
+        decision?: 'accept' | 'acceptForSession' | 'decline';
+      };
+      try { fs.unlinkSync(job.decisionPath); } catch { /* claimed */ }
+      if (decision.session !== job.session || decision.requestId !== run.pendingApproval.requestId || !decision.decision) return;
+      bridge.approve(decision.requestId, decision.decision);
+      delete run.pendingApproval;
+      persistRun();
+    } catch {
+      // No decision yet is the normal state while the user reviews the request.
+    }
+  };
+  approvalTimer = setInterval(pollApprovalDecision, 200);
+
   type TurnResult = { phase: Extract<BackgroundRunPhase, 'done' | 'error' | 'stopped'>; error?: string };
   const runTurn = (turn: BackgroundQueuedMessage, hasHistory: boolean): Promise<TurnResult> => new Promise((resolve) => {
     let settled = false;
@@ -192,36 +221,64 @@ export async function runBackgroundAgent(job: BackgroundRunJob): Promise<void> {
     const onEvent = (event: BridgeEvent): void => {
       if (event.type === 'entry') {
         record({ type: 'entry', mode: event.mode, entry: event.entry });
+        if (event.entry.kind === 'approval') {
+          if (event.entry.status === 'pending') {
+            run.pendingApproval = {
+              requestId: String(event.entry.data?.requestId ?? ''),
+              title: event.entry.title,
+              content: event.entry.content,
+              requestedAt: now()
+            };
+          } else delete run.pendingApproval;
+          persistRun();
+        }
       } else if (event.type === 'phase') {
         record({ type: 'phase', phase: event.phase });
         if (event.phase === 'done' || event.phase === 'error' || event.phase === 'stopped') {
           settle(event.phase, event.phase === 'error' ? 'Claude turn failed' : undefined);
         }
       } else if (event.type === 'error') {
-        record({ type: 'system', text: `Background Claude turn failed: ${event.message}`, level: 'error' });
+        record({ type: 'system', text: `Background ${provider === 'codex' ? 'Codex' : 'Claude'} turn failed: ${event.message}`, level: 'error' });
         record({ type: 'phase', phase: 'error' });
         bridge?.close();
         settle('error', event.message);
       } else if (event.type === 'native') {
         recordNative(event.event, event.known);
+      } else if (event.type === 'session') {
+        run.providerSessionId = event.providerSessionId ?? event.sessionId;
+        run.resolvedModel = event.model;
+        run.resumed = event.resumed;
+        persistRun();
       }
     };
     try {
-      bridge = new ClaudeBridge({
-        spawn: childProcess.spawn,
-        cwd: job.cwd,
-        sessionId: job.session,
-        hasHistory,
-        env: subscriptionEnv(process.env),
-        // A detached job can continue without Obsidian only when permission flow is
-        // non-interactive. The panel preserves supervised mode in-process instead.
-        permissionMode: job.permissionMode,
-        emit: onEvent
-      });
-      bridge.sendPrompt(turn.prompt, turn.effort);
+      const env = { ...subscriptionEnv(process.env), ...(job.environment ?? {}) };
+      bridge = provider === 'codex'
+        ? new CodexBridge({
+            spawn: childProcess.spawn,
+            cwd: job.cwd,
+            sessionId: job.session,
+            hasHistory,
+            threadId: run.providerSessionId ?? job.providerSessionId,
+            env,
+            permissionMode: job.permissionMode,
+            model: turn.model ?? job.model,
+            emit: onEvent
+          })
+        : new ClaudeBridge({
+            spawn: childProcess.spawn,
+            cwd: job.cwd,
+            sessionId: job.session,
+            hasHistory,
+            env,
+            permissionMode: job.permissionMode,
+            model: turn.model ?? job.model,
+            emit: onEvent
+          });
+      bridge.sendPrompt(turn.prompt, turn.effort, turn.model ?? job.model);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      record({ type: 'system', text: `Background Claude turn failed: ${message}`, level: 'error' });
+      record({ type: 'system', text: `Background ${provider === 'codex' ? 'Codex' : 'Claude'} turn failed: ${message}`, level: 'error' });
       record({ type: 'phase', phase: 'error' });
       settle('error', message);
     }
@@ -236,10 +293,12 @@ export async function runBackgroundAgent(job: BackgroundRunJob): Promise<void> {
       userText: job.userText,
       prompt: job.prompt,
       effort: job.effort,
+      model: job.model,
       queuedAt: now()
     };
     let hasHistory = job.hasHistory;
     const pending: BackgroundQueuedMessage[] = [];
+    const claimedQueueIds = new Set<string>();
 
     while (next && !finished) {
       if (stopRequested) {
@@ -249,9 +308,15 @@ export async function runBackgroundAgent(job: BackgroundRunJob): Promise<void> {
       record({ type: 'user', text: next.userText });
       record({ type: 'phase', phase: 'running' });
       run.phase = 'running';
+      run.requestedModel = next.model ?? job.model;
       persistRun();
 
       const result = await runTurn(next, hasHistory);
+      // Codex App Server is intentionally persistent; a detached worker owns only
+      // this turn (and its queued follow-ups), so close the provider process after
+      // each completed turn instead of leaking an idle app-server past `done`.
+      const completedBridge = bridge as AgentBridge | null;
+      if (completedBridge) completedBridge.close();
       bridge = null;
       if (result.phase !== 'done') {
         finish(result.phase, result.error);
@@ -261,7 +326,14 @@ export async function runBackgroundAgent(job: BackgroundRunJob): Promise<void> {
       // Drain every already-queued follow-up in FIFO order. A message written
       // during this atomic claim lands in a fresh queue file and is claimed after
       // the next turn, never overwritten by the worker's runtime writes.
-      pending.push(...claimQueuedMessages(job.queuePath, job.session, job.issuePath));
+      for (const message of claimQueuedMessages(job.queuePath, job.session, job.issuePath)) {
+        // A UI write racing the worker's atomic rename can recreate a stale
+        // snapshot. Stable ids make that race harmless: a claimed message is
+        // delivered at most once while fresh messages retain FIFO order.
+        if (message.id && claimedQueueIds.has(message.id)) continue;
+        if (message.id) claimedQueueIds.add(message.id);
+        pending.push(message);
+      }
       next = pending.shift();
       hasHistory = true;
     }

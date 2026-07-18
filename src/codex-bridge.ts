@@ -6,9 +6,9 @@
  * no API key is ever used or sent.
  *
  * Unlike Claude Code (a fresh `-p` process per turn), the Codex app server is a
- * long-lived process: one `initialize` + `thread/start` handshake sets up a thread,
- * then each turn is a `turn/start` request whose progress streams back as JSON-RPC
- * notifications. This bridge owns that lifecycle and normalizes every event into
+ * long-lived process: one `initialize` + `thread/start` or `thread/resume` handshake
+ * sets up a durable thread, then each turn is a `turn/start` request whose progress
+ * streams back as JSON-RPC notifications. This bridge owns that lifecycle and normalizes every event into
  * the exact same `BridgeEvent` / `TimelineEntry` stream the panel already renders
  * for Claude, so the card timeline, transcript store, and approval UI are shared.
  *
@@ -16,7 +16,7 @@
  * unit-tested from node; the host injects `spawn` and receives events via `emit`.
  */
 
-import type { AgentBridge, ChildProcessLike, Emit, PermissionMode, SpawnLike, TimelineEntry } from './agent-bridge';
+import { normalizeRunnerModel, type AgentBridge, type ChildProcessLike, type Emit, type PermissionMode, type SpawnLike, type TimelineEntry } from './agent-bridge';
 
 /**
  * JSON-RPC methods this bridge understands. Anything outside the set still shows in
@@ -54,9 +54,10 @@ export const KNOWN_CODEX_METHODS = new Set([
 export interface CodexBridgeOptions {
   spawn: SpawnLike;
   cwd: string;
-  /** The card's own resumable session id — kept as the transcript key. Codex mints
-   *  its own thread id internally; we do not re-key the card onto it. */
+  /** The card's stable transcript key. It is never replaced by Codex's thread id. */
   sessionId: string;
+  /** Persisted Codex App Server thread id from a prior bridge process. */
+  threadId?: string | null;
   hasHistory: boolean;
   emit: Emit;
   env?: Record<string, string | undefined>;
@@ -64,6 +65,8 @@ export interface CodexBridgeOptions {
    *  the default so a card's agent "just runs". 'supervised' → route each command /
    *  file write through the panel's Approve/Deny card (approvalPolicy "untrusted"). */
   permissionMode?: PermissionMode;
+  /** Optional concrete model slug. `default`/blank deliberately means omit. */
+  model?: string;
 }
 
 let counter = 0;
@@ -73,13 +76,17 @@ function uid(prefix: string): string {
 }
 
 export class CodexBridge implements AgentBridge {
+  readonly provider = 'codex' as const;
   sessionId: string;
+  get providerSessionId(): string | undefined {
+    return this.threadId ?? undefined;
+  }
   active = false;
   private proc: ChildProcessLike | null = null;
   private buffer = '';
   private started = false;
   private starting: Promise<void> | null = null;
-  private threadId: string | null = null;
+  private threadId: string | null;
   private turnId: string | null = null;
   private requestNumber = 0;
   private startedAt = 0;
@@ -91,29 +98,32 @@ export class CodexBridge implements AgentBridge {
 
   constructor(private readonly opts: CodexBridgeOptions) {
     this.sessionId = opts.sessionId;
+    this.threadId = cleanId(opts.threadId);
   }
 
   /** Begin one turn. Returns synchronously (like ClaudeBridge); the handshake and
    *  streaming happen asynchronously and surface only as emitted events. */
-  sendPrompt(prompt: string, effort: string): void {
+  sendPrompt(prompt: string, effort: string, model = this.opts.model): void {
     if (this.active) throw new Error('Codex already has an active turn');
     this.active = true;
     this.startedAt = nowMs();
-    void this.runTurn(prompt, effort).catch((error) => {
+    void this.runTurn(prompt, effort, model).catch((error) => {
       this.active = false;
       this.opts.emit({ type: 'error', message: `Codex turn failed: ${message(error)}` });
       this.opts.emit({ type: 'phase', phase: 'error', elapsedMs: Math.round(nowMs() - this.startedAt) });
     });
   }
 
-  private async runTurn(prompt: string, effort: string): Promise<void> {
-    await this.ensureStarted();
+  private async runTurn(prompt: string, effort: string, model?: string): Promise<void> {
+    await this.ensureStarted(model);
     if (!this.threadId) throw new Error('Codex did not return a thread id');
+    const selectedModel = normalizeRunnerModel(model);
     const result = await this.request('turn/start', {
       threadId: this.threadId,
       input: [{ type: 'text', text: prompt, text_elements: [] }],
       effort,
-      summary: 'detailed'
+      summary: 'detailed',
+      ...(selectedModel ? { model: selectedModel } : {})
     });
     const turn = asObject(result.turn);
     this.turnId = asString(turn.id) ?? this.turnId;
@@ -122,16 +132,20 @@ export class CodexBridge implements AgentBridge {
     // wrongly leave the phase at running.
   }
 
-  /** Spawn `codex app-server` once and run the initialize + thread/start handshake.
+  /** Spawn `codex app-server` once and start/resume a persisted thread.
    *  Idempotent: repeated turns reuse the same live process and thread. */
-  private ensureStarted(): Promise<void> {
+  private ensureStarted(model?: string): Promise<void> {
     if (this.started && this.proc) return Promise.resolve();
     if (this.starting) return this.starting;
-    this.starting = this.startProcess();
-    return this.starting;
+    const starting = this.startProcess(model);
+    this.starting = starting;
+    void starting.catch(() => {
+      if (this.starting === starting) this.starting = null;
+    });
+    return starting;
   }
 
-  private async startProcess(): Promise<void> {
+  private async startProcess(model?: string): Promise<void> {
     const ambient = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {};
     const env = { ...ambient, ...(this.opts.env ?? {}), NO_COLOR: '1', TERM: 'dumb' };
     const cwd = this.resolvedCwd();
@@ -148,19 +162,42 @@ export class CodexBridge implements AgentBridge {
     this.write({ method: 'initialized' });
 
     const supervised = (this.opts.permissionMode ?? 'bypass') === 'supervised';
-    const result = await this.request('thread/start', {
+    const selectedModel = normalizeRunnerModel(model);
+    const common = {
       cwd,
       runtimeWorkspaceRoots: cwd ? [cwd] : [],
       approvalPolicy: supervised ? 'untrusted' : 'never',
       sandbox: 'workspace-write',
-      ephemeral: true
-    });
+      ...(selectedModel ? { model: selectedModel } : {})
+    };
+    const savedThreadId = this.threadId;
+    if (this.opts.hasHistory && !savedThreadId) {
+      this.emitEntry('merge', {
+        id: uid('resume-warning'),
+        kind: 'system',
+        title: 'Codex context',
+        content: 'A saved transcript exists, but this legacy session has no Codex thread id. Starting a new durable Codex thread; prior text remains in the transcript but is not provider context.',
+        status: 'warning'
+      });
+    }
+    const resumed = !!savedThreadId;
+    const result = savedThreadId
+      ? await this.request('thread/resume', { threadId: savedThreadId, ...common })
+      : await this.request('thread/start', { ...common, ephemeral: false });
     const thread = asObject(result.thread);
     this.threadId = asString(thread.id) ?? null;
+    if (!this.threadId) throw new Error(`Codex ${resumed ? 'resume' : 'start'} did not return a thread id`);
     this.started = true;
-    // Mark the card's session started (transcript key stays the card id — Codex's
-    // thread id is internal and its ephemeral threads don't resume across restarts).
-    this.opts.emit({ type: 'session', sessionId: this.sessionId, model: asString(result.model) });
+    // Transcript identity remains the card UUID; providerSessionId is the separate,
+    // durable App Server identity the registry must persist for the next process.
+    this.opts.emit({
+      type: 'session',
+      sessionId: this.sessionId,
+      providerSessionId: this.threadId,
+      provider: this.provider,
+      model: asString(result.model),
+      resumed
+    });
   }
 
   private resolvedCwd(): string {
@@ -199,7 +236,6 @@ export class CodexBridge implements AgentBridge {
     this.proc = null;
     this.started = false;
     this.starting = null;
-    this.threadId = null;
     this.turnId = null;
   }
 
@@ -293,6 +329,9 @@ export class CodexBridge implements AgentBridge {
 
   private handleNotification(method: string, params: Record<string, unknown>): void {
     switch (method) {
+      case 'thread/started':
+        this.threadId = asString(asObject(params.thread).id) ?? this.threadId;
+        return;
       case 'turn/started': {
         this.turnId = asString(asObject(params.turn).id) ?? this.turnId;
         this.active = true;
@@ -397,13 +436,15 @@ export class CodexBridge implements AgentBridge {
 
   private onClose(): void {
     const wasActive = this.active;
+    const requestWasPending = this.pending.size > 0;
     this.rejectPending(new Error('Codex process exited'));
     this.proc = null;
     this.started = false;
     this.starting = null;
-    if (wasActive) {
+    if (wasActive && !requestWasPending) {
       this.active = false;
-      this.opts.emit({ type: 'phase', phase: 'done', elapsedMs: Math.round(nowMs() - this.startedAt) });
+      this.opts.emit({ type: 'error', message: 'Codex App Server exited before the active turn completed.' });
+      this.opts.emit({ type: 'phase', phase: 'error', elapsedMs: Math.round(nowMs() - this.startedAt) });
     }
   }
 
@@ -411,6 +452,12 @@ export class CodexBridge implements AgentBridge {
     for (const waiter of this.pending.values()) waiter.reject(error);
     this.pending.clear();
   }
+}
+
+function cleanId(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const id = value.trim();
+  return id || null;
 }
 
 function planText(params: Record<string, unknown>): string {

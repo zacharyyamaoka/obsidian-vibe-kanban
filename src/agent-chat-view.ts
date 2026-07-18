@@ -1,11 +1,12 @@
 import { ItemView, MarkdownRenderer, Menu, Notice, TFile, WorkspaceLeaf, setIcon } from 'obsidian';
 import { ClaudeBridge, subscriptionEnv, type AgentBridge, type BridgeEvent, type PermissionMode, type SpawnLike, type TimelineEntry } from './agent-bridge';
 import { CodexBridge } from './codex-bridge';
-import { isBackgroundRunActive, type BackgroundRunState } from './agent-background';
+import { isBackgroundRunActive, type BackgroundRunState, type IdentifiedBackgroundQueuedMessage } from './agent-background';
 import { composerAction } from './agent-composer';
 import { isSessionId, newSessionId } from './agent-session';
 import { buildContextBlock, buildIssuePrompt, extractWikiLinks, stripFrontmatter, type ContextEntry, type MentionItem } from './core';
 import { ContextPickerModal, MentionSuggest } from './mention-suggest';
+import { ConfirmActionModal, NotePickerModal, TextInputModal } from './modals';
 import { formatUsage, toolIcon, toolLabel } from './agent-format';
 import { detectProjectForPath, projectContextLink, type ProjectRef } from './projects';
 import { newAgentSession, replaceAgentSession, sessionTitle, visibleAgentSessions, type AgentSessionPhase, type AgentSessionRecord } from './session-registry';
@@ -78,6 +79,7 @@ interface PreparedTurn {
   text: string;
   prompt: string;
   effort: string;
+  model: string;
 }
 
 /**
@@ -105,6 +107,7 @@ export class VibeKanbanAgentView extends ItemView {
   private rawBodyEl: HTMLElement | null = null;
   private rawCount = 0;
   private rawUnknown = 0;
+  private lastAssistantText = '';
   /** A detached turn survives this view (and Obsidian) closing; this is its lease. */
   private backgroundRun: BackgroundRunState | null = null;
   private backgroundPoll: number | null = null;
@@ -121,7 +124,13 @@ export class VibeKanbanAgentView extends ItemView {
   //   once, not re-sent every turn. `suggest` is the in-composer `[[`/`@` picker. —
   private contextPaths: string[] = [];
   private announcedContext = new Set<string>();
+  /** Direct image attachments remain distinct from note context, but share the
+   * deterministic absolute-path prompt block at send time. */
+  private attachmentPaths: string[] = [];
+  private announcedAttachments = new Set<string>();
   private chipsEl: HTMLElement | null = null;
+  private slashMenuEl: HTMLElement | null = null;
+  private queueEl: HTMLElement | null = null;
   private suggest: MentionSuggest | null = null;
   private mentionCache: MentionItem[] | null = null;
 
@@ -203,6 +212,7 @@ export class VibeKanbanAgentView extends ItemView {
     this.queuedForegroundFollowUps = [];
     this.drainingQueuedFollowUps = false;
     this.entries.clear();
+    this.lastAssistantText = '';
     this.resetContext();
   }
 
@@ -210,6 +220,10 @@ export class VibeKanbanAgentView extends ItemView {
   private resetContext(): void {
     this.contextPaths = [];
     this.announcedContext.clear();
+    this.attachmentPaths = [];
+    this.announcedAttachments.clear();
+    this.slashMenuEl?.remove();
+    this.slashMenuEl = null;
   }
 
   getState(): Record<string, unknown> {
@@ -240,6 +254,15 @@ export class VibeKanbanAgentView extends ItemView {
     }
     this.issuePath = file.path;
     await this.render();
+  }
+
+  /** Workbench/review handoff: show the card and stage a deterministic next turn. */
+  prefill(text: string): void {
+    if (!this.inputEl) return;
+    this.inputEl.value = text;
+    this.updateComposerAction();
+    this.inputEl.focus();
+    this.inputEl.setSelectionRange(this.inputEl.value.length, this.inputEl.value.length);
   }
 
   /**
@@ -315,9 +338,7 @@ export class VibeKanbanAgentView extends ItemView {
       await this.replayTranscript();
     }
     const activeAgent = active?.agent ?? this.issue.agent;
-    if (activeAgent !== 'claude-code') {
-      this.systemLine(`This build's live copilot supports Claude Code; ${activeAgent} session resume is available from the AI panel.`);
-    }
+    if (activeAgent === 'manual') this.systemLine('Manual sessions keep history and metadata here; use Copy agent prompt to run them externally.');
   }
 
   /**
@@ -383,6 +404,7 @@ export class VibeKanbanAgentView extends ItemView {
     ]);
     this.backgroundRun = run;
     this.replayBackgroundNative(run);
+    await this.renderQueuePanel();
     if (model && model.updated !== this.renderedTranscriptUpdated) this.renderSavedTranscript(model);
     if (isBackgroundRunActive(run)) {
       this.setRunning(true);
@@ -440,6 +462,10 @@ export class VibeKanbanAgentView extends ItemView {
       tab.createSpan({ cls: 'ovk-agent-tab-name', text: session.title });
       if (session.phase === 'running') tab.createSpan({ cls: 'ovk-agent-tab-live', attr: { 'aria-label': 'Running' } });
       tab.onclick = () => void this.switchAgentSession(session.id);
+      tab.oncontextmenu = (event) => {
+        event.preventDefault();
+        this.openSessionActions(event, session);
+      };
     }
 
     const controls = bar.createDiv({ cls: 'ovk-agent-tab-controls' });
@@ -449,6 +475,74 @@ export class VibeKanbanAgentView extends ItemView {
     const history = controls.createEl('button', { cls: 'ovk-agent-tab-action', attr: { type: 'button', title: 'Session history' } });
     setIcon(history, 'history');
     history.onclick = (event) => this.openSessionHistory(event, issue);
+    const more = controls.createEl('button', { cls: 'ovk-agent-tab-action', attr: { type: 'button', title: 'Active session actions' } });
+    setIcon(more, 'ellipsis');
+    more.disabled = !this.activeSession();
+    more.onclick = (event) => {
+      const active = this.activeSession();
+      if (active) this.openSessionActions(event, active);
+    };
+  }
+
+  private openSessionActions(event: MouseEvent, session: AgentSessionRecord): void {
+    const menu = new Menu();
+    menu.addItem((item) => item.setTitle('Rename session').setIcon('pencil').onClick(() => {
+      new TextInputModal(this.app, 'Rename session', 'Name', session.title, async (title) => {
+        const sessions = replaceAgentSession(this.issue?.sessions ?? [], session.id, { title, updated: new Date().toISOString() });
+        await this.persistSessionRecords(sessions, this.activeSessionId || session.id);
+        await this.render(true);
+      }).open();
+    }));
+    menu.addItem((item) => item
+      .setTitle(session.archived ? 'Restore session' : 'Archive session')
+      .setIcon(session.archived ? 'archive-restore' : 'archive')
+      .setDisabled(session.phase === 'running')
+      .onClick(() => void this.setSessionArchived(session, !session.archived)));
+    menu.addSeparator();
+    menu.addItem((item) => item.setTitle('Remove from card…').setIcon('unlink').setDisabled(session.phase === 'running').onClick(() => {
+      this.confirmRemoveSession(session, false);
+    }));
+    menu.addItem((item) => item.setTitle('Delete session and transcript…').setIcon('trash-2').setDisabled(session.phase === 'running').onClick(() => {
+      this.confirmRemoveSession(session, true);
+    }));
+    menu.showAtMouseEvent(event);
+  }
+
+  private async setSessionArchived(session: AgentSessionRecord, archived: boolean): Promise<void> {
+    const sessions = replaceAgentSession(this.issue?.sessions ?? [], session.id, { archived, updated: new Date().toISOString() });
+    const nextSelected = session.id === this.activeSessionId && archived
+      ? visibleAgentSessions(sessions).find((candidate) => candidate.id !== session.id)?.id ?? session.id
+      : this.activeSessionId || session.id;
+    await this.persistSessionRecords(sessions, nextSelected);
+    this.activeSessionId = nextSelected;
+    await this.render(true);
+  }
+
+  private confirmRemoveSession(session: AgentSessionRecord, deleteTranscript: boolean): void {
+    const detail = deleteTranscript
+      ? `Remove “${session.title}” from this card and permanently delete its local transcript. This does not delete provider-side history.`
+      : `Remove “${session.title}” from this card. Its local transcript file is kept and can be recovered manually.`;
+    new ConfirmActionModal(this.app, deleteTranscript ? 'Delete session transcript?' : 'Remove session?', detail, deleteTranscript ? 'Delete transcript' : 'Remove session', async () => {
+      await this.removeSession(session, deleteTranscript);
+    }).open();
+  }
+
+  private async removeSession(session: AgentSessionRecord, deleteTranscript: boolean): Promise<void> {
+    if (!this.issue || session.phase === 'running') return;
+    if (session.id === this.activeSessionId) await this.unbindSession();
+    const sessions = this.issue.sessions.filter((candidate) => candidate.id !== session.id);
+    const selected = visibleAgentSessions(sessions)[0]?.id ?? sessions[0]?.id ?? '';
+    await this.persistSessionRecords(sessions, selected);
+    this.activeSessionId = selected;
+    if (deleteTranscript) {
+      const path = this.plugin.transcripts.pathFor(session.id);
+      try {
+        if (await this.plugin.app.vault.adapter.exists(path)) await this.plugin.app.vault.adapter.remove(path);
+      } catch (error) {
+        new Notice(`Session was removed, but its transcript could not be deleted: ${error instanceof Error ? error.message : error}`);
+      }
+    }
+    await this.render(true);
   }
 
   private openSessionHistory(event: MouseEvent, issue: IssueData): void {
@@ -582,12 +676,33 @@ export class VibeKanbanAgentView extends ItemView {
     const effort = (active?.effort ?? this.issue?.effort ?? 'high') as Effort;
     const defaultModel = this.plugin.settings.defaultModel;
 
+    if (this.plugin.settings.agentProfiles.length) {
+      const selected = this.plugin.settings.agentProfiles.find((profile) => profile.id === this.issue?.profile);
+      const profileWord = this.configWord(words, selected?.name ?? 'Profile', 'Reusable agent profile — click to apply');
+      profileWord.addClass('ovk-agent-profile-word');
+      profileWord.onclick = (event) => {
+        const menu = new Menu();
+        menu.addItem((item) => item.setTitle('No profile').setChecked(!selected).onClick(() => void this.applyProfile('')));
+        for (const profile of this.plugin.settings.agentProfiles) {
+          menu.addItem((item) => item
+            .setTitle(profile.name)
+            .setChecked(profile.id === selected?.id)
+            .onClick(() => void this.applyProfile(profile.id)));
+        }
+        menu.showAtMouseEvent(event);
+      };
+    }
+
     const provider = this.configWord(words, PROVIDER_LABELS[agent] ?? 'Manual', 'Agent — click to switch');
     provider.onclick = (event) => {
       const menu = new Menu();
       for (const [value, label] of PROVIDER_OPTIONS) {
         menu.addItem((item) => item.setTitle(label).setChecked(value === agent)
-          .onClick(() => void this.updateSessionConfig({ agent: value })));
+          .onClick(() => {
+            const knownElsewhere = Object.values(CHAT_MODEL_PRESETS).some((models) => models.includes(model));
+            const nextModel = !model || model === 'default' || CHAT_MODEL_PRESETS[value].includes(model) || !knownElsewhere ? model : 'default';
+            void this.updateSessionConfig({ agent: value, model: nextModel || 'default' });
+          }));
       }
       menu.showAtMouseEvent(event);
     };
@@ -625,6 +740,25 @@ export class VibeKanbanAgentView extends ItemView {
     };
   }
 
+  private async applyProfile(profileId: string): Promise<void> {
+    const file = this.plugin.app.vault.getAbstractFileByPath(this.issuePath);
+    if (!(file instanceof TFile) || !this.issue) return;
+    const profile = this.plugin.settings.agentProfiles.find((candidate) => candidate.id === profileId);
+    if (!profile) {
+      await this.plugin.store.update(file, { profile: '' });
+      this.issue = { ...this.issue, profile: '' };
+      await this.render(true);
+      return;
+    }
+    const config = { agent: profile.agent, model: profile.model, effort: profile.effort };
+    const active = this.activeSession();
+    if (active) await this.patchActiveSession(config);
+    await this.plugin.store.update(file, { profile: profile.id, ...config });
+    this.issue = { ...this.issue, profile: profile.id, ...config };
+    await this.plugin.rememberSessionDefaults(config);
+    await this.render(true);
+  }
+
   /** One bare clickable word in the config bar, styled like the launcher's words. */
   private configWord(parent: HTMLElement, text: string, title: string): HTMLButtonElement {
     const word = parent.createEl('button', { cls: 'ovk-launch-word', attr: { type: 'button', title } });
@@ -648,6 +782,17 @@ export class VibeKanbanAgentView extends ItemView {
     setIcon(curBtn.createSpan({ cls: 'ovk-ctx-btn-icon' }), 'file-text');
     curBtn.createSpan({ text: 'Current note' });
     curBtn.onclick = () => this.addCurrentNoteToContext();
+    const attachBtn = tools.createEl('button', { cls: 'ovk-ctx-btn', attr: { type: 'button', title: 'Attach an image from the vault' } });
+    setIcon(attachBtn.createSpan({ cls: 'ovk-ctx-btn-icon' }), 'image-plus');
+    attachBtn.createSpan({ text: 'Image' });
+    attachBtn.onclick = () => this.openImagePicker();
+    const promptBtn = tools.createEl('button', { cls: 'ovk-ctx-btn', attr: { type: 'button', title: 'Insert a reusable prompt tag or slash command' } });
+    setIcon(promptBtn.createSpan({ cls: 'ovk-ctx-btn-icon' }), 'command');
+    promptBtn.createSpan({ text: 'Prompts' });
+    promptBtn.onclick = (event) => this.openPromptTags(event);
+
+    this.queueEl = composer.createDiv({ cls: 'ovk-agent-queue-host' });
+    void this.renderQueuePanel();
 
     this.inputEl = composer.createEl('textarea', {
       cls: 'ovk-agent-input',
@@ -664,7 +809,10 @@ export class VibeKanbanAgentView extends ItemView {
     };
     // Cursor's useful little distinction: with an empty composer, the primary
     // affordance is Interrupt; once there is a draft, it becomes Send again.
-    this.inputEl.oninput = () => this.updateComposerAction();
+    this.inputEl.oninput = () => {
+      this.updateComposerAction();
+      this.updateSlashMenu(composer);
+    };
     // Bolt the `[[` / `@` note picker onto the composer; a pick also pins the note.
     this.suggest = new MentionSuggest(
       this.inputEl,
@@ -724,12 +872,69 @@ export class VibeKanbanAgentView extends ItemView {
     new ContextPickerModal(this.plugin.app, (file) => this.attachContext(file.path)).open();
   }
 
+  private openImagePicker(): void {
+    const images = this.plugin.app.vault.getFiles().filter((file) => /^(png|jpe?g|gif|webp|svg|bmp|avif)$/i.test(file.extension));
+    new NotePickerModal(
+      this.plugin.app,
+      images,
+      (file) => {
+        if (!this.attachmentPaths.includes(file.path)) this.attachmentPaths.push(file.path);
+        this.renderChips();
+      },
+      'Attach image',
+      'vault images'
+    ).open();
+  }
+
+  private openPromptTags(event: MouseEvent): void {
+    const menu = new Menu();
+    const tags = this.plugin.settings.promptTags;
+    if (!tags.length) menu.addItem((item) => item.setTitle('No prompt tags configured').setDisabled(true));
+    for (const tag of tags) {
+      menu.addItem((item) => item
+        .setTitle(`/${tag.id} · ${tag.label}`)
+        .setIcon('text-cursor-input')
+        .onClick(() => this.insertPromptTag(tag.prompt)));
+    }
+    menu.showAtMouseEvent(event);
+  }
+
+  private insertPromptTag(prompt: string): void {
+    if (!this.inputEl) return;
+    const before = this.inputEl.value.trim();
+    this.inputEl.value = before ? `${before}\n\n${prompt}` : prompt;
+    this.slashMenuEl?.remove();
+    this.slashMenuEl = null;
+    this.updateComposerAction();
+    this.inputEl.focus();
+    this.inputEl.setSelectionRange(this.inputEl.value.length, this.inputEl.value.length);
+  }
+
+  /** Lightweight slash discovery appears only for a leading `/query`. */
+  private updateSlashMenu(composer: HTMLElement): void {
+    this.slashMenuEl?.remove();
+    this.slashMenuEl = null;
+    const match = this.inputEl.value.match(/^\/([\w-]*)$/);
+    if (!match) return;
+    const query = (match[1] ?? '').toLowerCase();
+    const tags = this.plugin.settings.promptTags.filter((tag) => !query || tag.id.toLowerCase().includes(query) || tag.label.toLowerCase().includes(query));
+    if (!tags.length) return;
+    const list = composer.createDiv({ cls: 'ovk-slash-menu', attr: { role: 'listbox', 'aria-label': 'Prompt slash commands' } });
+    this.slashMenuEl = list;
+    for (const tag of tags.slice(0, 8)) {
+      const row = list.createEl('button', { cls: 'ovk-slash-item', attr: { type: 'button', role: 'option' } });
+      row.createSpan({ cls: 'ovk-slash-command', text: `/${tag.id}` });
+      row.createSpan({ cls: 'ovk-slash-label', text: tag.label });
+      row.onclick = () => this.insertPromptTag(tag.prompt);
+    }
+  }
+
   /** Render the pinned-context chip row; a check icon marks already-sent notes. */
   private renderChips(): void {
     const el = this.chipsEl;
     if (!el) return;
     el.empty();
-    el.toggleClass('is-empty', this.contextPaths.length === 0);
+    el.toggleClass('is-empty', this.contextPaths.length === 0 && this.attachmentPaths.length === 0);
     for (const path of this.contextPaths) {
       const file = this.plugin.app.vault.getAbstractFileByPath(path);
       const name = file instanceof TFile ? file.basename : path;
@@ -741,6 +946,20 @@ export class VibeKanbanAgentView extends ItemView {
       setIcon(remove, 'x');
       remove.onclick = () => {
         this.contextPaths = this.contextPaths.filter((candidate) => candidate !== path);
+        this.renderChips();
+      };
+    }
+    for (const path of this.attachmentPaths) {
+      const file = this.plugin.app.vault.getAbstractFileByPath(path);
+      const name = file instanceof TFile ? file.name : path;
+      const sent = this.announcedAttachments.has(path);
+      const chip = el.createSpan({ cls: `ovk-ctx-chip ovk-attachment-chip${sent ? ' is-sent' : ''}`, attr: { title: sent ? `${path} · sent to the agent` : path } });
+      setIcon(chip.createSpan({ cls: 'ovk-ctx-chip-icon' }), sent ? 'check' : 'image');
+      chip.createSpan({ cls: 'ovk-ctx-chip-name', text: name });
+      const remove = chip.createSpan({ cls: 'ovk-ctx-chip-x', attr: { 'aria-label': 'Remove attachment' } });
+      setIcon(remove, 'x');
+      remove.onclick = () => {
+        this.attachmentPaths = this.attachmentPaths.filter((candidate) => candidate !== path);
         this.renderChips();
       };
     }
@@ -1031,15 +1250,21 @@ export class VibeKanbanAgentView extends ItemView {
       return null;
     }
     const ambientEnv = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {};
-    const env = subscriptionEnv(ambientEnv);
-    const agent = this.activeSession()?.agent ?? this.issue.agent;
+    const profile = this.plugin.settings.agentProfiles.find((candidate) => candidate.id === this.issue?.profile);
+    const env = { ...subscriptionEnv(ambientEnv), ...(profile?.environment ?? {}) };
+    const active = this.activeSession();
+    const agent = active?.agent ?? this.issue.agent;
+    const model = active?.model ?? this.issue.model;
+    const bypass = profile ? profile.bypassPermissions : this.plugin.settings.bypassPermissions;
     if (agent === 'codex') {
-      const permissionMode: PermissionMode = this.plugin.settings.bypassPermissions ? 'bypass' : 'supervised';
+      const permissionMode: PermissionMode = bypass ? 'bypass' : 'supervised';
       this.bridge = new CodexBridge({
         spawn,
         cwd: this.issue.workspace,
         sessionId: binding.sessionId,
         hasHistory: binding.hasHistory,
+        threadId: active?.runner?.providerSessionId,
+        model,
         env,
         permissionMode,
         emit: (event) => this.onBridgeEvent(event)
@@ -1051,6 +1276,7 @@ export class VibeKanbanAgentView extends ItemView {
       cwd: this.issue.workspace,
       sessionId: binding.sessionId,
       hasHistory: binding.hasHistory,
+      model,
       env,
       permissionMode: 'supervised',
       emit: (event) => this.onBridgeEvent(event)
@@ -1099,11 +1325,24 @@ export class VibeKanbanAgentView extends ItemView {
     this.suggest?.close();
 
     const turn = prepared ?? this.prepareTurn(text);
+    const profile = this.plugin.settings.agentProfiles.find((candidate) => candidate.id === this.issue?.profile);
+    const bypass = profile ? profile.bypassPermissions : this.plugin.settings.bypassPermissions;
+    // Every provider runs behind the durable worker. Supervised approvals travel
+    // through its tiny decision file, so closing/restarting Obsidian no longer
+    // owns or kills the provider process.
+    const detached = !!active;
+    const timestamp = new Date().toISOString();
 
     await this.patchActiveSession({
       started: true,
       phase: 'running',
-      title: active?.title.startsWith('New agent') ? sessionTitle(text) : active?.title
+      title: active?.title.startsWith('New agent') ? sessionTitle(text) : active?.title,
+      runner: {
+        ...(active?.runner ?? {}),
+        owner: detached ? 'detached' : 'foreground',
+        startedAt: active?.runner?.startedAt ?? timestamp,
+        updated: timestamp
+      }
     });
     // The first prompt is the transition from the top-of-panel new-agent
     // composer to the normal conversation layout. Re-render immediately so the
@@ -1115,14 +1354,14 @@ export class VibeKanbanAgentView extends ItemView {
     // Starting (or resuming) a turn is the explicit workflow transition: a card
     // leaves To do/review and becomes In progress before the runner is detached.
     const issueFile = this.plugin.app.vault.getAbstractFileByPath(this.issuePath);
-    if (issueFile instanceof TFile) await this.plugin.store.update(issueFile, { status: 'in-progress' });
+    if (issueFile instanceof TFile) {
+      await this.plugin.store.update(issueFile, { status: 'in-progress' });
+      await this.plugin.clearIssueAttention(issueFile);
+    }
 
-    // Bypass mode is deliberately worker-owned: no approval needs an open UI, so
-    // this detached process can finish the turn after Obsidian exits. Supervised
-    // mode retains the foreground bridge because an approval card is its contract.
-    // Only Claude Code has the detached worker today; Codex runs in the foreground
-    // bridge below (its App Server lifecycle is not yet ported to agent-worker).
-    if (active?.agent === 'claude-code' && this.plugin.settings.bypassPermissions) {
+    // The detached worker owns Claude and Codex turns in both bypass and supervised
+    // modes. Pending approvals remain clickable through durable decision IPC.
+    if (active) {
       this.bridge?.close();
       this.bridge = null;
       const run = await this.plugin.startBackgroundRun({
@@ -1131,12 +1370,27 @@ export class VibeKanbanAgentView extends ItemView {
         userText: turn.text,
         prompt: turn.prompt,
         effort: turn.effort,
+        model: turn.model,
+        provider: active.agent,
+        providerSessionId: active.runner?.providerSessionId,
+        environment: profile?.environment ?? {},
         cwd: this.issue?.workspace ?? '',
         hasHistory: binding.hasHistory,
-        permissionMode: 'bypass'
+        permissionMode: bypass ? 'bypass' : 'supervised'
       });
       if (run) {
         this.backgroundRun = run;
+        await this.patchActiveSession({
+          runner: {
+            owner: 'detached',
+            ...(run.pid ? { pid: run.pid } : {}),
+            ...(run.providerSessionId ? { providerSessionId: run.providerSessionId } : {}),
+            ...(run.resolvedModel ? { resolvedModel: run.resolvedModel } : {}),
+            startedAt: active?.runner?.startedAt ?? timestamp,
+            updated: new Date().toISOString(),
+            resumed: run.resumed
+          }
+        });
         this.statusEl.setText('starting in background…');
         this.startBackgroundPoll(binding.sessionId);
         return;
@@ -1160,7 +1414,7 @@ export class VibeKanbanAgentView extends ItemView {
     }
     this.plugin.transcripts.record({ type: 'user', text });
     try {
-      bridge.sendPrompt(turn.prompt, turn.effort);
+      bridge.sendPrompt(turn.prompt, turn.effort, turn.model);
     } catch (error) {
       this.setRunning(false);
       this.systemLine(String(error instanceof Error ? error.message : error), 'error');
@@ -1183,25 +1437,104 @@ export class VibeKanbanAgentView extends ItemView {
     const background = isBackgroundRunActive(this.backgroundRun)
       ? this.backgroundRun
       : await this.plugin.getBackgroundRun(this.activeSessionId);
-    if (active?.agent === 'claude-code' && this.issue && isBackgroundRunActive(background)) {
+    if (active && this.issue && isBackgroundRunActive(background)) {
       this.backgroundRun = background;
       const queued = await this.plugin.enqueueBackgroundFollowUp({
         session: this.activeSessionId,
         issuePath: this.issuePath,
         userText: turn.text,
         prompt: turn.prompt,
-        effort: turn.effort
+        effort: turn.effort,
+        model: turn.model
       });
       if (!queued) {
         new Notice('Could not queue the follow-up. Try Send again.');
         return false;
       }
       this.statusEl.setText(`${queued} queued`);
+      await this.renderQueuePanel();
       return true;
     }
     this.queuedForegroundFollowUps.push(turn);
     this.statusEl.setText(`${this.queuedForegroundFollowUps.length} queued`);
+    await this.renderQueuePanel();
     return true;
+  }
+
+  private async renderQueuePanel(): Promise<void> {
+    const host = this.queueEl;
+    if (!host || !host.isConnected) return;
+    let durable: IdentifiedBackgroundQueuedMessage[] = [];
+    const background = isBackgroundRunActive(this.backgroundRun)
+      ? this.backgroundRun
+      : await this.plugin.getBackgroundRun(this.activeSessionId);
+    if (isBackgroundRunActive(background)) durable = await this.plugin.listBackgroundFollowUps(this.activeSessionId);
+    if (host !== this.queueEl || !host.isConnected) return;
+    host.empty();
+    const count = durable.length + this.queuedForegroundFollowUps.length;
+    if (!count) return;
+    const details = host.createEl('details', { cls: 'ovk-agent-queue' });
+    details.open = true;
+    const summary = details.createEl('summary');
+    setIcon(summary.createSpan(), 'list-ordered');
+    summary.createSpan({ text: `${count} queued follow-up${count === 1 ? '' : 's'}` });
+    const list = details.createDiv({ cls: 'ovk-agent-queue-list' });
+    durable.forEach((message, index) => this.renderDurableQueueRow(list, message, index, durable.length));
+    this.queuedForegroundFollowUps.forEach((turn, index) => this.renderForegroundQueueRow(list, turn, index));
+  }
+
+  private renderDurableQueueRow(parent: HTMLElement, message: IdentifiedBackgroundQueuedMessage, index: number, count: number): void {
+    const row = parent.createDiv({ cls: 'ovk-agent-queue-row' });
+    row.createSpan({ cls: 'ovk-agent-queue-index', text: String(index + 1) });
+    row.createSpan({ cls: 'ovk-agent-queue-text', text: message.userText });
+    const actions = row.createDiv({ cls: 'ovk-agent-queue-actions' });
+    const move = (icon: string, title: string, to: number) => {
+      const button = actions.createEl('button', { cls: 'clickable-icon', attr: { type: 'button', title } });
+      setIcon(button, icon);
+      button.disabled = to < 0 || to >= count;
+      button.onclick = async () => { await this.plugin.reorderBackgroundFollowUp(this.activeSessionId, message.id, to); await this.renderQueuePanel(); };
+    };
+    move('arrow-up', 'Move earlier', index - 1);
+    move('arrow-down', 'Move later', index + 1);
+    const edit = actions.createEl('button', { cls: 'clickable-icon', attr: { type: 'button', title: 'Edit queued follow-up' } });
+    setIcon(edit, 'pencil');
+    edit.onclick = () => new TextInputModal(this.app, 'Edit queued follow-up', 'Message', message.userText, async (value) => {
+      const prepared = this.prepareTurn(value);
+      await this.plugin.editBackgroundFollowUp(this.activeSessionId, message.id, { userText: value, prompt: prepared.prompt, effort: prepared.effort, model: prepared.model });
+      await this.renderQueuePanel();
+    }).open();
+    const cancel = actions.createEl('button', { cls: 'clickable-icon', attr: { type: 'button', title: 'Cancel queued follow-up' } });
+    setIcon(cancel, 'x');
+    cancel.onclick = async () => { await this.plugin.cancelBackgroundFollowUp(this.activeSessionId, message.id); await this.renderQueuePanel(); };
+  }
+
+  private renderForegroundQueueRow(parent: HTMLElement, turn: PreparedTurn, index: number): void {
+    const row = parent.createDiv({ cls: 'ovk-agent-queue-row' });
+    row.createSpan({ cls: 'ovk-agent-queue-index', text: String(index + 1) });
+    row.createSpan({ cls: 'ovk-agent-queue-text', text: turn.text });
+    const actions = row.createDiv({ cls: 'ovk-agent-queue-actions' });
+    const move = (icon: string, title: string, delta: number) => {
+      const button = actions.createEl('button', { cls: 'clickable-icon', attr: { type: 'button', title } });
+      setIcon(button, icon);
+      button.disabled = index + delta < 0 || index + delta >= this.queuedForegroundFollowUps.length;
+      button.onclick = () => {
+        const target = index + delta;
+        const [item] = this.queuedForegroundFollowUps.splice(index, 1);
+        this.queuedForegroundFollowUps.splice(target, 0, item);
+        void this.renderQueuePanel();
+      };
+    };
+    move('arrow-up', 'Move earlier', -1);
+    move('arrow-down', 'Move later', 1);
+    const edit = actions.createEl('button', { cls: 'clickable-icon', attr: { type: 'button', title: 'Edit queued follow-up' } });
+    setIcon(edit, 'pencil');
+    edit.onclick = () => new TextInputModal(this.app, 'Edit queued follow-up', 'Message', turn.text, (value) => {
+      this.queuedForegroundFollowUps[index] = this.prepareTurn(value);
+      void this.renderQueuePanel();
+    }).open();
+    const cancel = actions.createEl('button', { cls: 'clickable-icon', attr: { type: 'button', title: 'Cancel queued follow-up' } });
+    setIcon(cancel, 'x');
+    cancel.onclick = () => { this.queuedForegroundFollowUps.splice(index, 1); void this.renderQueuePanel(); };
   }
 
   /** Start the next queued follow-up only after the preceding turn is terminal. */
@@ -1211,6 +1544,7 @@ export class VibeKanbanAgentView extends ItemView {
     if (!turn) return;
     this.drainingQueuedFollowUps = true;
     try {
+      await this.renderQueuePanel();
       await this.dispatchMessage(turn.text, turn);
     } finally {
       this.drainingQueuedFollowUps = false;
@@ -1219,19 +1553,27 @@ export class VibeKanbanAgentView extends ItemView {
 
   /** Build the immutable CLI payload at the instant the user presses Send. */
   private prepareTurn(text: string): PreparedTurn {
-    let prompt = this.primed || !this.issue ? text : `${buildIssuePrompt(this.issue)}\n\n---\n${text}`;
+    const firstTurn = !this.primed && !!this.issue;
+    let prompt = firstTurn && this.issue ? `${buildIssuePrompt(this.issue)}\n\n---\n${text}` : text;
+    const profile = this.plugin.settings.agentProfiles.find((candidate) => candidate.id === this.issue?.profile);
+    if (firstTurn && profile?.instructions.trim()) prompt = `${profile.instructions.trim()}\n\n---\n${prompt}`;
     this.primed = true;
     const contextBlock = buildContextBlock(this.collectContextForSend(text));
     if (contextBlock) prompt = `${contextBlock}\n\n---\n${prompt}`;
-    return { text, prompt, effort: this.effort };
+    const model = this.activeSession()?.model ?? this.issue?.model ?? 'default';
+    return { text, prompt, effort: this.effort, model };
   }
 
   private onBridgeEvent(event: BridgeEvent): void {
     if (event.type === 'entry') {
       this.renderEntry(event.mode, event.entry);
       this.plugin.transcripts.record({ type: 'entry', mode: event.mode, entry: event.entry });
+      if (event.entry.kind === 'approval' && event.entry.status === 'pending') {
+        const file = this.plugin.app.vault.getAbstractFileByPath(this.issuePath);
+        if (file instanceof TFile) void this.plugin.setIssueAttention(file, 'approval', event.entry.title || 'Agent approval requested');
+      }
     } else if (event.type === 'session') {
-      this.persistSession(event.sessionId);
+      this.persistSession(event);
     } else if (event.type === 'phase') {
       void this.onPhase(event.phase);
       this.plugin.transcripts.record({ type: 'phase', phase: event.phase });
@@ -1240,6 +1582,8 @@ export class VibeKanbanAgentView extends ItemView {
     } else if (event.type === 'error') {
       this.systemLine(event.message, 'error');
       this.plugin.transcripts.record({ type: 'system', text: event.message, level: 'error' });
+      const file = this.plugin.app.vault.getAbstractFileByPath(this.issuePath);
+      if (file instanceof TFile) void this.plugin.setIssueAttention(file, 'failure', event.message);
     }
   }
 
@@ -1249,7 +1593,20 @@ export class VibeKanbanAgentView extends ItemView {
     if (phase === 'error') this.statusEl.setText('error');
     if (phase === 'stopped') this.statusEl.setText('stopped');
     const file = this.plugin.app.vault.getAbstractFileByPath(this.issuePath);
-    if (file instanceof TFile) await this.plugin.reconcileAgentSession(file, this.activeSessionId, phase);
+    if (file instanceof TFile) {
+      await this.plugin.reconcileAgentSession(file, this.activeSessionId, phase);
+      if (phase === 'running') await this.plugin.clearIssueAttention(file);
+      else if (phase === 'done') {
+        const asksQuestion = /(?:\?|please (?:choose|confirm|tell me|provide)|let me know)\s*$/i.test(this.lastAssistantText.trim());
+        await this.plugin.setIssueAttention(
+          file,
+          asksQuestion ? 'question' : 'review',
+          asksQuestion ? 'The agent completed its turn with a question.' : 'Agent turn completed and is ready for review.',
+          asksQuestion ? 'attention' : 'completion'
+        );
+      }
+      else if (phase === 'error') await this.plugin.setIssueAttention(file, 'failure', 'The agent turn failed. Open the session for details.');
+    }
     else await this.patchActiveSession({ phase: phase as AgentSessionPhase });
     if (phase !== 'running') await this.dispatchQueuedFollowUps();
   }
@@ -1305,20 +1662,23 @@ export class VibeKanbanAgentView extends ItemView {
     return true;
   }
 
-  private persistSession(sessionId: string): void {
-    if (!isSessionId(sessionId)) return;
+  private persistSession(event: Extract<BridgeEvent, { type: 'session' }>): void {
     const file = this.plugin.app.vault.getAbstractFileByPath(this.issuePath);
     const active = this.activeSession();
     if (!(file instanceof TFile) || !this.issue || !active) return;
-    if (active.id === sessionId) {
-      void this.patchActiveSession({ started: true });
-      return;
-    }
-    const sessions = this.issue.sessions.map((session) => session.id === active.id
-      ? { ...session, id: sessionId, started: true, updated: new Date().toISOString() }
-      : session);
-    this.activeSessionId = sessionId;
-    void this.persistSessionRecords(sessions, sessionId);
+    const updated = new Date().toISOString();
+    void this.patchActiveSession({
+      started: true,
+      runner: {
+        ...(active.runner ?? {}),
+        owner: 'foreground',
+        ...(event.providerSessionId ? { providerSessionId: event.providerSessionId } : {}),
+        ...(event.model ? { resolvedModel: event.model } : {}),
+        startedAt: active.runner?.startedAt ?? updated,
+        updated,
+        resumed: event.resumed
+      }
+    });
   }
 
   /**
@@ -1370,6 +1730,7 @@ export class VibeKanbanAgentView extends ItemView {
       record.body.setText(entry.content);
     }
     if (entry.status === 'complete') this.renderMarkdown(record.body, record.streamed ?? entry.content ?? record.body.getText());
+    if (entry.status === 'complete') this.lastAssistantText = record.streamed ?? entry.content ?? record.body.getText();
     this.scrollToEnd();
   }
 
@@ -1438,6 +1799,8 @@ export class VibeKanbanAgentView extends ItemView {
     record.root.setAttr('data-status', entry.status ?? '');
     if (entry.status === 'pending') {
       this.renderApprovalBody(record.body, entry);
+      const file = this.plugin.app.vault.getAbstractFileByPath(this.issuePath);
+      if (file instanceof TFile) void this.plugin.setIssueAttention(file, 'approval', entry.title || 'Agent approval requested');
     } else {
       record.body.empty();
       const allow = !!entry.status && entry.status !== 'declined';
@@ -1455,7 +1818,12 @@ export class VibeKanbanAgentView extends ItemView {
     const actions = body.createDiv({ cls: 'ovk-approval-actions' });
     const decide = (decision: 'accept' | 'acceptForSession' | 'decline') => {
       try {
-        this.bridge?.approve(requestId, decision);
+        if (this.bridge) this.bridge.approve(requestId, decision);
+        else void this.plugin.approveBackgroundRun(this.activeSessionId, requestId, decision).then((accepted) => {
+          if (!accepted) new Notice('This approval is no longer pending. Refresh the session to see its current state.');
+        });
+        const file = this.plugin.app.vault.getAbstractFileByPath(this.issuePath);
+        if (file instanceof TFile) void this.plugin.clearIssueAttention(file);
       } catch (error) {
         this.systemLine(String(error instanceof Error ? error.message : error), 'error');
       }
@@ -1516,6 +1884,14 @@ export class VibeKanbanAgentView extends ItemView {
       const file = this.plugin.app.metadataCache.getFirstLinkpathDest(link, this.issuePath || '');
       if (file instanceof TFile) add(file);
     }
+    for (const path of this.attachmentPaths) {
+      if (this.announcedAttachments.has(path) || seen.has(path)) continue;
+      const file = this.plugin.app.vault.getAbstractFileByPath(path);
+      if (!(file instanceof TFile)) continue;
+      seen.add(path);
+      this.announcedAttachments.add(path);
+      entries.push({ link: `Image: ${file.name}`, path: base ? `${base}/${file.path}` : file.path, kind: 'file' });
+    }
     if (entries.length) this.renderChips();
     return entries;
   }
@@ -1536,8 +1912,33 @@ export class VibeKanbanAgentView extends ItemView {
     const head = root.createDiv({ cls: 'ovk-msg-head' });
     setIcon(head.createSpan({ cls: 'ovk-msg-avatar' }), 'user');
     head.createSpan({ cls: 'ovk-msg-name', text: 'You' });
+    const actions = head.createDiv({ cls: 'ovk-msg-actions' });
+    const edit = actions.createEl('button', { cls: 'clickable-icon', attr: { type: 'button', title: 'Edit in a new fork (history stays unchanged)' } });
+    setIcon(edit, 'pencil');
+    edit.onclick = () => void this.forkPriorMessage(text, false);
+    const retry = actions.createEl('button', { cls: 'clickable-icon', attr: { type: 'button', title: 'Retry in a new fork (history stays unchanged)' } });
+    setIcon(retry, 'rotate-ccw');
+    retry.onclick = () => void this.forkPriorMessage(text, true);
     this.renderMarkdown(root.createDiv({ cls: 'ovk-msg-body' }), text);
     this.scrollToEnd();
+  }
+
+  /** Prior history is immutable: edit/retry explicitly creates a sibling session. */
+  private async forkPriorMessage(text: string, retry: boolean): Promise<void> {
+    if (this.running) {
+      new Notice('Finish or interrupt the active turn before forking an earlier message.');
+      return;
+    }
+    await this.createNewAgent();
+    if (!this.inputEl) return;
+    this.inputEl.value = text;
+    this.updateComposerAction();
+    if (retry) await this.onSend();
+    else {
+      this.inputEl.focus();
+      this.inputEl.select();
+      this.systemLine('Editing in a new fork. The original session history is unchanged.');
+    }
   }
 
   private systemLine(text: string, kind: 'system' | 'error' = 'system'): void {

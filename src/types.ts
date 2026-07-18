@@ -29,6 +29,11 @@ export const ISSUE_PROPERTIES = {
   blockedBy: 'vibe-blocked-by',
   blocks: 'vibe-blocks',
   duplicates: 'vibe-duplicates',
+  duplicateOf: 'vibe-duplicate-of',
+  duplicatedBy: 'vibe-duplicated-by',
+  blocked: 'vibe-blocked',
+  blockedCount: 'vibe-blocked-count',
+  archived: 'vibe-archived',
   description: 'vibe-description',
   preview: 'vibe-preview',
   /**
@@ -138,6 +143,11 @@ export interface IssueData {
   blockedBy: string[];
   blocks: string[];
   duplicates: string[];
+  duplicateOf: string[];
+  duplicatedBy: string[];
+  blocked: boolean;
+  blockedCount: number;
+  archived: boolean;
   description: string;
   excerpt: string;
   preview: IssuePreview | null;
@@ -224,7 +234,7 @@ export interface ObsidianVibeKanbanSettings {
   selfHealEnabled: boolean;
   bridgeRepoPath: string;
   knownWorkspaces: string[];
-  /** Root used for card-owned worktrees. Empty chooses `<repo>/.vibe-kanban`. */
+  /** Root used for card-owned worktrees. Empty chooses a sibling path beside the repository. */
   worktreeRoot: string;
   notificationsEnabled: boolean;
   notifyOnCompletion: boolean;

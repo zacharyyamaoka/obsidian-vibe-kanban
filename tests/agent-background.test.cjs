@@ -19,6 +19,60 @@ test('background run paths stay under the private transcript folder', () => {
   assert.equal(background.isBackgroundRunActive({ phase: 'done' }), false);
 });
 
+test('durable follow-up queue supports list, edit, cancel, and reorder without weakening FIFO', () => {
+  const queue = {
+    version: 1,
+    session: SID,
+    issuePath: 'Issues/OVK-36.md',
+    updated: 1,
+    messages: [
+      background.createBackgroundQueuedMessage({ userText: 'one', prompt: 'prompt one', effort: 'high', model: 'claude-opus-4-6', queuedAt: 1 }, 'q1'),
+      background.createBackgroundQueuedMessage({ userText: 'two', prompt: 'prompt two', effort: 'medium', model: 'default', queuedAt: 2 }, 'q2'),
+      background.createBackgroundQueuedMessage({ userText: 'three', prompt: 'prompt three', effort: 'low', queuedAt: 3 }, 'q3')
+    ]
+  };
+
+  assert.deepEqual(background.listBackgroundQueuedMessages(queue).map((message) => message.id), ['q1', 'q2', 'q3']);
+  const edited = background.editBackgroundQueuedMessage(queue, 'q2', {
+    userText: 'two edited',
+    prompt: 'prompt two edited',
+    model: 'claude-sonnet-4-6'
+  }, 10);
+  assert.deepEqual(edited.messages.map((message) => message.userText), ['one', 'two edited', 'three']);
+  assert.equal(edited.messages[1].model, 'claude-sonnet-4-6');
+  assert.equal(edited.revision, 1);
+
+  const reordered = background.reorderBackgroundQueuedMessage(edited, 'q3', 0, 11);
+  assert.deepEqual(reordered.messages.map((message) => message.id), ['q3', 'q1', 'q2']);
+  const cancelled = background.cancelBackgroundQueuedMessage(reordered, 'q1', 12);
+  assert.deepEqual(cancelled.messages.map((message) => message.id), ['q3', 'q2']);
+  assert.deepEqual(cancelled.messages.map((message) => message.userText), ['three', 'two edited'], 'array order remains the worker FIFO');
+  assert.equal(cancelled.revision, 3);
+
+  assert.equal(background.editBackgroundQueuedMessage(cancelled, 'missing', { userText: 'no' }), cancelled);
+  assert.equal(background.cancelBackgroundQueuedMessage(cancelled, 'missing'), cancelled);
+  assert.equal(background.reorderBackgroundQueuedMessage(cancelled, 'missing', 0), cancelled);
+  assert.equal(background.editBackgroundQueuedMessage(cancelled, 'q2', { prompt: '' }), cancelled, 'invalid blank prompts are rejected');
+});
+
+test('legacy queue rows receive deterministic ids without changing their order', () => {
+  const legacy = {
+    version: 1,
+    session: SID,
+    issuePath: 'Issues/OVK-36.md',
+    updated: 5,
+    messages: [
+      { userText: 'legacy one', prompt: 'full one', effort: 'high', queuedAt: 4 },
+      { userText: 'legacy two', prompt: 'full two', effort: 'high', queuedAt: 5 }
+    ]
+  };
+  const first = background.listBackgroundQueuedMessages(legacy);
+  const second = background.listBackgroundQueuedMessages(legacy);
+  assert.deepEqual(first.map((message) => message.id), second.map((message) => message.id));
+  assert.deepEqual(first.map((message) => message.userText), ['legacy one', 'legacy two']);
+  assert.equal(background.isBackgroundFollowUpQueue(legacy), true);
+});
+
 function waitForExit(child) {
   return new Promise((resolve, reject) => {
     let stderr = '';
@@ -29,6 +83,20 @@ function waitForExit(child) {
       else reject(new Error(`worker exited ${code}: ${stderr}`));
     });
   });
+}
+
+async function waitForJson(file, predicate, timeoutMs = 5_000) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  while (Date.now() < deadline) {
+    try {
+      const value = JSON.parse(await fsp.readFile(file, 'utf8'));
+      last = value;
+      if (predicate(value)) return value;
+    } catch { /* writer has not published its first atomic snapshot yet */ }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error(`Timed out waiting for ${file}; last snapshot: ${JSON.stringify(last)}`);
 }
 
 test('detached-worker program owns the turn and atomically leaves a reloadable completed transcript', async () => {
@@ -59,6 +127,7 @@ process.stdin.on('data', () => {
     process.exit(0);
   }, 25);
 });
+
 `, { mode: 0o755 });
     await fsp.mkdir(path.dirname(jobPath), { recursive: true });
     await fsp.writeFile(jobPath, JSON.stringify({
@@ -93,7 +162,99 @@ process.stdin.on('data', () => {
     assert.equal(reply.entry.content, 'Still working after Obsidian closed.');
     assert.equal(runtime.phase, 'done');
     assert.equal(runtime.session, SID);
+    assert.equal(runtime.owner, 'detached');
+    assert.equal(runtime.provider, 'claude-code');
+    assert.equal(runtime.providerSessionId, SID);
+    assert.equal(runtime.resolvedModel, 'fake-claude');
     await assert.rejects(fsp.access(jobPath), /ENOENT/, 'job descriptor is removed after the worker reads it');
+  } finally {
+    await fsp.rm(root, { recursive: true, force: true });
+  }
+});
+
+test('detached Codex survives supervision and resolves approval through durable decision IPC', async () => {
+  const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'ovk-background-codex-'));
+  try {
+    const bin = path.join(root, 'bin');
+    const transcriptPath = path.join(root, 'transcripts', `${SID}.json`);
+    const runtimePath = path.join(root, 'transcripts', 'runs', `${SID}.run.json`);
+    const jobPath = path.join(root, 'transcripts', 'runs', `${SID}.job.json`);
+    const queuePath = path.join(root, 'transcripts', 'runs', `${SID}.queue.json`);
+    const decisionPath = path.join(root, 'transcripts', 'runs', `${SID}.decision.json`);
+    const observedDecisionPath = path.join(root, 'codex-decision.json');
+    const threadId = '019f72de-0b94-7842-849d-c61547cb9b52';
+    await fsp.mkdir(bin, { recursive: true });
+    await fsp.writeFile(path.join(bin, 'codex'), `#!/usr/bin/env node
+const fs = require('node:fs');
+const readline = require('node:readline');
+const rl = readline.createInterface({ input: process.stdin });
+const emit = (value) => process.stdout.write(JSON.stringify(value) + '\\n');
+const threadId = '${threadId}';
+rl.on('line', (line) => {
+  const message = JSON.parse(line);
+  if (message.method === 'initialize') emit({ id: message.id, result: { userAgent: 'fake-codex/1' } });
+  else if (message.method === 'thread/start') emit({ id: message.id, result: { thread: { id: threadId }, model: 'gpt-5.6-terra' } });
+  else if (message.method === 'turn/start') {
+    emit({ id: message.id, result: { turn: { id: 'turn-detached' } } });
+    emit({ method: 'turn/started', params: { turn: { id: 'turn-detached' } } });
+    emit({ id: 77, method: 'item/commandExecution/requestApproval', params: { command: 'npm test', cwd: process.cwd() } });
+  } else if (message.id === 77 && message.result) {
+    fs.writeFileSync(${JSON.stringify(observedDecisionPath)}, JSON.stringify(message.result));
+    emit({ method: 'item/started', params: { item: { id: 'i1', type: 'agentMessage', text: '' } } });
+    emit({ method: 'item/agentMessage/delta', params: { itemId: 'i1', delta: 'Approved and still running after restart.' } });
+    emit({ method: 'item/completed', params: { item: { id: 'i1', type: 'agentMessage', text: 'Approved and still running after restart.' } } });
+    emit({ method: 'turn/completed', params: { turn: { id: 'turn-detached', status: 'completed' } } });
+  }
+});
+`, { mode: 0o755 });
+    await fsp.mkdir(path.dirname(jobPath), { recursive: true });
+    await fsp.writeFile(jobPath, JSON.stringify({
+      version: 1,
+      session: SID,
+      issuePath: 'Issues/OVK-CODEX.md',
+      userText: 'Run the supervised Codex task',
+      prompt: 'Do the task and ask before commands.',
+      effort: 'ultra',
+      model: 'gpt-5.6-terra',
+      provider: 'codex',
+      cwd: root,
+      hasHistory: false,
+      transcriptPath,
+      runtimePath,
+      queuePath,
+      decisionPath,
+      permissionMode: 'supervised'
+    }));
+
+    const worker = path.join(__dirname, '..', '.test-dist', 'agent-worker.cjs');
+    const child = spawn(process.execPath, [worker, jobPath], {
+      cwd: root,
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      stdio: ['ignore', 'ignore', 'pipe']
+    });
+    const exit = waitForExit(child);
+    const pending = await waitForJson(runtimePath, (run) => run.pendingApproval?.requestId === 'codex:77');
+    assert.equal(pending.provider, 'codex');
+    assert.equal(pending.providerSessionId, threadId);
+    assert.equal(pending.pendingApproval.content, 'npm test');
+    await fsp.writeFile(decisionPath, JSON.stringify({
+      session: SID,
+      requestId: 'codex:77',
+      decision: 'accept'
+    }));
+    await exit;
+
+    const runtime = JSON.parse(await fsp.readFile(runtimePath, 'utf8'));
+    const transcript = JSON.parse(await fsp.readFile(transcriptPath, 'utf8'));
+    const decision = JSON.parse(await fsp.readFile(observedDecisionPath, 'utf8'));
+    assert.equal(runtime.phase, 'done');
+    assert.equal(runtime.provider, 'codex');
+    assert.equal(runtime.providerSessionId, threadId);
+    assert.equal(runtime.resolvedModel, 'gpt-5.6-terra');
+    assert.equal(runtime.pendingApproval, undefined);
+    assert.equal(decision.decision, 'accept');
+    assert.equal(transcript.phase, 'done');
+    assert.equal(transcript.items.find((item) => item.kind === 'entry' && item.entry.kind === 'assistant').entry.content, 'Approved and still running after restart.');
   } finally {
     await fsp.rm(root, { recursive: true, force: true });
   }
@@ -137,6 +298,7 @@ process.stdin.on('data', (chunk) => {
       userText: 'Initial task',
       prompt: 'Initial full prompt',
       effort: 'high',
+      model: 'claude-opus-4-6',
       cwd: root,
       hasHistory: false,
       transcriptPath,
@@ -153,6 +315,7 @@ process.stdin.on('data', (chunk) => {
         userText: 'Please also add the regression test.',
         prompt: 'Queued full prompt',
         effort: 'medium',
+        model: 'claude-sonnet-4-6',
         queuedAt: Date.now()
       }]
     }));
@@ -174,6 +337,8 @@ process.stdin.on('data', (chunk) => {
     assert.equal(calls.length, 2);
     assert.ok(calls[0].args.includes('--session-id'));
     assert.ok(calls[1].args.includes('--resume'));
+    assert.deepEqual(calls[0].args.slice(calls[0].args.indexOf('--model'), calls[0].args.indexOf('--model') + 2), ['--model', 'claude-opus-4-6']);
+    assert.deepEqual(calls[1].args.slice(calls[1].args.indexOf('--model'), calls[1].args.indexOf('--model') + 2), ['--model', 'claude-sonnet-4-6']);
     assert.equal(calls[1].message, 'Queued full prompt');
     await assert.rejects(fsp.access(queuePath), /ENOENT/, 'worker claims and clears the consumed queue file');
   } finally {

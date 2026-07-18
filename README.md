@@ -73,6 +73,20 @@ Other notes (`.md`) and Bases (`.base`) are never used as a preview — they are
 
 The former fenced `vibe-kanban` block and standalone board tab are intentionally not the primary UI anymore. Existing card notes and their YAML schema remain compatible.
 
+
+## Upstream workbench, triage, and durable runners
+
+The 2026-07 upstream port adds two first-class navigation surfaces without changing the file-first model:
+
+- **Workbench** — open from a rendered issue, board-card action, or **Open workbench for the active issue**. Its five tabs are **Overview**, **Changes**, **Processes**, **Relations**, and **Pull request**.
+- **Workspace triage** — open from the left-ribbon panel icon or **Open global workspace triage**. It groups every active card across projects into needs-attention, blocked, working, review, and active queues.
+
+Workbench capabilities include repository/target-branch discovery, real isolated Git worktrees, read-only status/conflicts, changed-file and normalized agent-task telemetry, structured diffs, local inline review comments, searchable process logs, sub-issue progress and typed relationships, and `gh`-backed PR/review-comment flows. Git or forge writes always show the exact command and require confirmation; the plugin never synthesizes force-push, reset, clean, branch deletion, or worktree removal.
+
+Claude Code and Codex turns use the same detached worker boundary in bypass or supervised mode. The card stores the provider-native Claude session/Codex thread separately from its transcript ID, so UI restarts preserve context, queued follow-ups, approvals, cancellation, selected models, and terminal attention state. Completed turns can raise local notices, desktop notifications, and sound according to Settings; quiet mode suppresses only those side effects, not durable card state.
+
+Additional portable issue properties include `vibe-repository`, `vibe-target-branch`, `vibe-worktree`, `vibe-pull-request`, `vibe-needs-attention`, `vibe-attention-reason`, `vibe-blocked-by`, `vibe-blocks`, duplicate relationships, Base-filterable blocked/count projections, `vibe-profile`, and `vibe-archived`. Reusable agent profiles and prompt tags live in plugin settings; image attachments remain separate from the existing `[[` / `@` note-context workflow.
+
 ## Hidden agent context (copy a card, say "implement this")
 
 A common workflow is to copy a card's file path and tell a CLI agent — Claude Code or Codex — *"implement this: `<path>`"*. The agent reads the raw note off disk, so the plugin writes a **hidden pointer** into every card: the `vibe-agent-context` **frontmatter property**, whose value is wrapped in an Obsidian `%%…%%` comment. It lives in the frontmatter — not the note body — so editing (or aggressively deleting) the body can't remove it, yet it stays out of the way (the rendered card only shows whitelisted fields) and is plain text a CLI agent sees. Rather than repeat the full instructions on every card, the pointer names **one editable protocol note** — the "kanban context prompt" — so you change how every agent works in a single place.

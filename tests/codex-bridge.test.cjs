@@ -12,7 +12,7 @@ const THREAD = '019f72de-0b94-7842-849d-c61547cb9b52';
  * the notification stream a simple turn produces. `scripted` lets a test inject its
  * own turn notifications (e.g. an approval request).
  */
-function fakeCodex({ turnNotifications } = {}) {
+function fakeCodex({ turnNotifications, resumeError } = {}) {
   const listeners = { data: [], close: [], error: [] };
   const child = {
     pid: 4242,
@@ -49,6 +49,10 @@ function fakeCodex({ turnNotifications } = {}) {
     queueMicrotask(() => {
       if (msg.method === 'initialize') push({ id: msg.id, result: { userAgent: 'fake/0.144.5' } });
       else if (msg.method === 'thread/start') push({ id: msg.id, result: { thread: { id: THREAD }, model: 'gpt-5.6-sol' } });
+      else if (msg.method === 'thread/resume') {
+        if (resumeError) push({ id: msg.id, error: { code: -32001, message: resumeError } });
+        else push({ id: msg.id, result: { thread: { id: msg.params.threadId }, model: 'gpt-5.6-terra' } });
+      }
       else if (msg.method === 'turn/start') {
         const turnId = 'turn-1';
         push({ id: msg.id, result: { turn: { id: turnId } } });
@@ -83,6 +87,7 @@ test('a turn does the app-server handshake and streams the assistant reply', asy
   const threadStart = child._written.map((w) => JSON.parse(w.trim())).find((m) => m.method === 'thread/start');
   assert.equal(threadStart.params.cwd, '/repo');
   assert.equal(threadStart.params.approvalPolicy, 'never');
+  assert.equal(threadStart.params.ephemeral, false, 'new threads persist so a later bridge can resume them');
 
   // turn/start carried the prompt and effort.
   const turnStart = child._written.map((w) => JSON.parse(w.trim())).find((m) => m.method === 'turn/start');
@@ -93,6 +98,9 @@ test('a turn does the app-server handshake and streams the assistant reply', asy
   // The card session is marked started without being re-keyed onto the thread id.
   const session = events.find((e) => e.type === 'session');
   assert.equal(session.sessionId, CARD_SESSION);
+  assert.equal(session.provider, 'codex');
+  assert.equal(session.providerSessionId, THREAD);
+  assert.equal(session.resumed, false);
   assert.equal(session.model, 'gpt-5.6-sol');
 
   // The reply streamed, then merged to the final text and completed.
@@ -108,6 +116,102 @@ test('a turn does the app-server handshake and streams the assistant reply', asy
   assert.ok(phases.includes('running'));
   assert.equal(phases[phases.length - 1], 'done');
   assert.equal(bridge.active, false);
+});
+
+test('selected Codex model is forwarded, while default is honestly omitted', async () => {
+  const explicit = fakeCodex();
+  const explicitBridge = new CodexBridge({
+    spawn: explicit.spawn,
+    cwd: '/repo',
+    sessionId: CARD_SESSION,
+    hasHistory: false,
+    model: 'gpt-5.6-terra',
+    emit: () => {}
+  });
+  explicitBridge.sendPrompt('use terra', 'ultra');
+  await settle();
+  const explicitFrames = explicit.child._written.map((frame) => JSON.parse(frame.trim()));
+  assert.equal(explicitFrames.find((frame) => frame.method === 'thread/start').params.model, 'gpt-5.6-terra');
+  assert.equal(explicitFrames.find((frame) => frame.method === 'turn/start').params.model, 'gpt-5.6-terra');
+
+  const defaults = fakeCodex();
+  const defaultBridge = new CodexBridge({
+    spawn: defaults.spawn,
+    cwd: '/repo',
+    sessionId: CARD_SESSION,
+    hasHistory: false,
+    model: 'default',
+    emit: () => {}
+  });
+  defaultBridge.sendPrompt('use provider default', 'high');
+  await settle();
+  const defaultFrames = defaults.child._written.map((frame) => JSON.parse(frame.trim()));
+  assert.equal(Object.hasOwn(defaultFrames.find((frame) => frame.method === 'thread/start').params, 'model'), false);
+  assert.equal(Object.hasOwn(defaultFrames.find((frame) => frame.method === 'turn/start').params, 'model'), false);
+});
+
+test('a persisted Codex thread resumes without changing transcript identity', async () => {
+  const events = [];
+  const { spawn, child } = fakeCodex();
+  const bridge = new CodexBridge({
+    spawn,
+    cwd: '/repo',
+    sessionId: CARD_SESSION,
+    threadId: THREAD,
+    hasHistory: true,
+    model: 'gpt-5.6-terra',
+    emit: (event) => events.push(event)
+  });
+  bridge.sendPrompt('continue the real thread', 'high');
+  await settle();
+
+  const frames = child._written.map((frame) => JSON.parse(frame.trim()));
+  assert.ok(frames.some((frame) => frame.method === 'thread/resume'));
+  assert.equal(frames.some((frame) => frame.method === 'thread/start'), false);
+  const resume = frames.find((frame) => frame.method === 'thread/resume');
+  assert.equal(resume.params.threadId, THREAD);
+  assert.equal(resume.params.model, 'gpt-5.6-terra');
+  assert.equal(frames.find((frame) => frame.method === 'turn/start').params.threadId, THREAD);
+
+  const session = events.find((event) => event.type === 'session');
+  assert.equal(session.sessionId, CARD_SESSION, 'the vault transcript remains keyed by the card session');
+  assert.equal(session.providerSessionId, THREAD, 'the provider thread is exposed separately for YAML persistence');
+  assert.equal(session.resumed, true);
+  assert.equal(session.model, 'gpt-5.6-terra');
+  assert.equal(bridge.providerSessionId, THREAD);
+});
+
+test('a stale Codex thread fails visibly instead of silently replacing context', async () => {
+  const events = [];
+  const { spawn, child } = fakeCodex({ resumeError: 'thread not found' });
+  const bridge = new CodexBridge({
+    spawn,
+    cwd: '/repo',
+    sessionId: CARD_SESSION,
+    threadId: THREAD,
+    hasHistory: true,
+    emit: (event) => events.push(event)
+  });
+  bridge.sendPrompt('continue', 'high');
+  await settle();
+
+  const methods = child._written.map((frame) => JSON.parse(frame.trim()).method).filter(Boolean);
+  assert.ok(methods.includes('thread/resume'));
+  assert.equal(methods.includes('thread/start'), false, 'the bridge never fabricates a replacement conversation');
+  assert.match(events.find((event) => event.type === 'error').message, /thread not found/);
+  assert.equal(events.filter((event) => event.type === 'phase').at(-1).phase, 'error');
+});
+
+test('legacy Codex transcript without a thread id starts durable context with an honest warning', async () => {
+  const events = [];
+  const { spawn, child } = fakeCodex();
+  const bridge = new CodexBridge({ spawn, cwd: '/repo', sessionId: CARD_SESSION, hasHistory: true, emit: (event) => events.push(event) });
+  bridge.sendPrompt('continue legacy history', 'high');
+  await settle();
+  const start = child._written.map((frame) => JSON.parse(frame.trim())).find((frame) => frame.method === 'thread/start');
+  assert.equal(start.params.ephemeral, false);
+  const warning = events.find((event) => event.type === 'entry' && event.entry.title === 'Codex context');
+  assert.match(warning.entry.content, /no Codex thread id/);
 });
 
 test('supervised mode surfaces a command approval and the decision is written back', async () => {

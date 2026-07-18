@@ -323,18 +323,21 @@ export class VibeKanbanBasesView extends BasesView {
       void this.moveIssue(dragged, column.value, entries, statusProperty, orderProperty, index);
     };
     if (!cardsForColumn.length) cards.createDiv({ cls: 'ovk-empty-column', text: 'Drop a note here' });
-    for (const boardEntry of cardsForColumn) this.renderCard(cards, boardEntry);
+    const issues = entries.map(({ issue }) => issue);
+    for (const boardEntry of cardsForColumn) this.renderCard(cards, boardEntry, issues);
   }
 
-  private renderCard(parent: HTMLElement, boardEntry: BoardEntry): void {
+  private renderCard(parent: HTMLElement, boardEntry: BoardEntry, issues: IssueData[]): void {
     const { entry, issue } = boardEntry;
     const card = parent.createDiv({ cls: `ovk-card ovk-priority-${issue.priority}` });
     const running = hasRunningAgentSession(issue.sessions);
     if (running) card.addClass('is-running');
+    if (issue.needsAttention) card.addClass('needs-attention');
+    if (issue.blocked || issue.blockedBy.length) card.addClass('is-blocked');
     if (entry.file.path === this.selectedPath) card.addClass('is-selected');
     card.draggable = true;
     card.tabIndex = 0;
-    card.setAttr('aria-label', `${issue.id}: ${issue.basename}${running ? ' — agent is working' : ''}`);
+    card.setAttr('aria-label', `${issue.id}: ${issue.basename}${running ? ' — agent is working' : ''}${issue.needsAttention ? ` — needs attention: ${issue.attentionReason}` : ''}`);
     card.ondragstart = (event) => {
       this.dragged = boardEntry;
       event.dataTransfer?.setData('text/plain', entry.file.path);
@@ -380,6 +383,14 @@ export class VibeKanbanBasesView extends BasesView {
     const marker = top.createSpan({ cls: `ovk-priority-marker is-${issue.priority}` });
     marker.setAttr('aria-label', issue.priority === 'none' ? 'No priority' : `${issue.priority} priority`);
     top.createSpan({ cls: 'ovk-issue-id', text: issue.id });
+    if (issue.needsAttention) {
+      const attention = top.createSpan({
+        cls: 'ovk-card-attention',
+        attr: { title: issue.attentionDetail || `Needs attention: ${humanize(issue.attentionReason)}` }
+      });
+      setIcon(attention.createSpan(), 'bell-ring');
+      attention.createSpan({ text: humanize(issue.attentionReason || 'attention') });
+    }
     if (running) {
       const activity = top.createSpan({ cls: 'ovk-card-activity', attr: { title: 'Agent is working in the background' } });
       setIcon(activity.createSpan({ cls: 'ovk-live-spinner' }), 'loader-circle');
@@ -404,6 +415,29 @@ export class VibeKanbanBasesView extends BasesView {
       const tagList = card.createDiv({ cls: 'ovk-card-tags' });
       for (const tag of tags) tagList.createSpan({ cls: 'ovk-tag', text: tag });
     }
+    const children = issues.filter((candidate) => {
+      const parent = stripWikiSyntax(candidate.parent);
+      return parent === issue.basename || parent === issue.path || parent === issue.id;
+    });
+    if (children.length || issue.blocked || issue.blockedBy.length || issue.pullRequest) {
+      const telemetry = card.createDiv({ cls: 'ovk-card-telemetry' });
+      if (children.length) {
+        const done = children.filter((child) => child.status === 'done').length;
+        const progress = telemetry.createSpan({ cls: 'ovk-card-progress', attr: { title: `${done} of ${children.length} sub-issues complete` } });
+        setIcon(progress.createSpan(), 'list-checks');
+        progress.createSpan({ text: `${done}/${children.length}` });
+      }
+      if (issue.blocked || issue.blockedBy.length) {
+        const blocked = telemetry.createSpan({ cls: 'ovk-card-blocked', attr: { title: `Blocked by ${issue.blockedBy.join(', ')}` } });
+        setIcon(blocked.createSpan(), 'circle-slash-2');
+        blocked.createSpan({ text: issue.blockedBy.length ? `${issue.blockedBy.length} blocked` : 'Blocked' });
+      }
+      if (issue.pullRequest) {
+        const pr = telemetry.createSpan({ cls: 'ovk-card-pr', attr: { title: issue.pullRequest } });
+        setIcon(pr.createSpan(), 'git-pull-request');
+        pr.createSpan({ text: issue.pullRequestState || 'PR' });
+      }
+    }
     const footer = card.createDiv({ cls: 'ovk-card-footer' });
     const meta = footer.createDiv({ cls: 'ovk-card-meta' });
     meta.createSpan({ text: agentLabel(issue.agent) });
@@ -418,6 +452,28 @@ export class VibeKanbanBasesView extends BasesView {
     aiButton.onclick = (event) => {
       event.stopPropagation();
       void this.plugin.openAiSession(entry.file);
+    };
+    const workbenchButton = footer.createEl('button', {
+      cls: 'ovk-card-ai ovk-card-workbench',
+      attr: { 'aria-label': 'Open workbench', title: 'Open Git, review, process, and relationship workbench' }
+    });
+    workbenchButton.type = 'button';
+    workbenchButton.draggable = false;
+    setIcon(workbenchButton, 'panels-top-left');
+    workbenchButton.onclick = (event) => {
+      event.stopPropagation();
+      void this.plugin.openWorkbench(entry.file);
+    };
+    const menuButton = footer.createEl('button', {
+      cls: 'ovk-card-ai ovk-card-menu',
+      attr: { 'aria-label': 'Issue actions', title: 'Issue actions' }
+    });
+    menuButton.type = 'button';
+    menuButton.draggable = false;
+    setIcon(menuButton, 'ellipsis');
+    menuButton.onclick = (event) => {
+      event.stopPropagation();
+      this.plugin.openIssueActions(entry.file, event);
     };
   }
 
@@ -549,6 +605,11 @@ export class VibeKanbanBasesView extends BasesView {
       frontmatter[ISSUE_PROPERTIES.blockedBy] ??= [];
       frontmatter[ISSUE_PROPERTIES.blocks] ??= [];
       frontmatter[ISSUE_PROPERTIES.duplicates] ??= [];
+      frontmatter[ISSUE_PROPERTIES.duplicateOf] ??= [];
+      frontmatter[ISSUE_PROPERTIES.duplicatedBy] ??= [];
+      frontmatter[ISSUE_PROPERTIES.blocked] ??= false;
+      frontmatter[ISSUE_PROPERTIES.blockedCount] ??= 0;
+      frontmatter[ISSUE_PROPERTIES.archived] ??= false;
       frontmatter[ISSUE_PROPERTIES.created] ??= timestamp;
       frontmatter[ISSUE_PROPERTIES.modified] = timestamp;
     });

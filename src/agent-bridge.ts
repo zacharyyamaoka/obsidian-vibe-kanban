@@ -135,6 +135,23 @@ export function normalizeRunnerModel(model: unknown): string | undefined {
 }
 
 /**
+ * The Obsidian picker uses friendly labels; Claude's CLI accepts aliases or full
+ * model ids. Keep that presentation/storage choice out of argv while allowing a
+ * custom full id to pass through unchanged.
+ */
+export function normalizeClaudeModel(model: unknown): string | undefined {
+  const selected = normalizeRunnerModel(model);
+  if (!selected) return undefined;
+  const aliases: Record<string, string> = {
+    'opus 4.8': 'opus',
+    'sonnet 5': 'sonnet',
+    'haiku 4.5': 'haiku',
+    'fable 5': 'fable'
+  };
+  return aliases[selected.toLowerCase()] ?? selected;
+}
+
+/**
  * The prompt for a self-heal session: when the drawer flags an event type this
  * parser doesn't know, we dispatch this to a `claude` running in the plugin's own
  * repo so it can teach the bridge the new event — a bridge that repairs itself.
@@ -196,7 +213,7 @@ export function claudeCommand(
     '--replay-user-messages',
     '--effort', effort
   );
-  const selectedModel = normalizeRunnerModel(model);
+  const selectedModel = normalizeClaudeModel(model);
   if (selectedModel) command.push('--model', selectedModel);
   command.push(hasHistory ? '--resume' : '--session-id', sessionId);
   return command;
@@ -218,6 +235,7 @@ export class ClaudeBridge implements AgentBridge {
   private proc: ChildProcessLike | null = null;
   private buffer = '';
   private hasHistory: boolean;
+  private currentTurnResumed = false;
   private startedAt = 0;
   private currentMessageId = 'claude-message';
   private blocks = new Map<number, { id: string; kind: TimelineEntry['kind']; title: string }>();
@@ -250,6 +268,7 @@ export class ClaudeBridge implements AgentBridge {
   sendPrompt(prompt: string, effort: string, model = this.opts.model): void {
     if (this.active) throw new Error('Claude already has an active turn');
     this.startedAt = nowMs();
+    this.currentTurnResumed = this.hasHistory;
     this.active = true;
     this.blocks.clear();
     // Inherit the ambient environment (PATH, HOME, and the CLI's own auth) so the
@@ -355,7 +374,7 @@ export class ClaudeBridge implements AgentBridge {
           providerSessionId: this.sessionId,
           provider: this.provider,
           model: payload.model as string | undefined,
-          resumed: this.hasHistory
+          resumed: this.currentTurnResumed
         });
       }
     } else if (type === 'stream_event') {

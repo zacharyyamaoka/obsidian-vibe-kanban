@@ -599,24 +599,25 @@ export function extractWikiLinks(text: string): string[] {
 }
 
 export interface ContextEntry {
-  /** Wikilink label shown back to the user (`[[link]]`). */
+  /** Human label shown back to the user. */
   link: string;
   /** Absolute (or vault-relative) path the agent should read. */
   path: string;
+  kind?: 'note' | 'file';
 }
 
 /**
- * The context section prepended to a message when notes are attached. It hands
- * the agent the wikilink identity plus a concrete path so a filesystem-capable
- * CLI (Claude Code / Codex) can read the note regardless of its working
+ * The context section prepended to a message when vault files are attached. It
+ * hands the agent a readable label plus a concrete path so a filesystem-capable
+ * CLI (Claude Code / Codex) can read a note or image regardless of its working
  * directory. Empty string when nothing is attached, so the caller can skip it.
  */
 export function buildContextBlock(entries: ContextEntry[]): string {
   if (!entries.length) return '';
   return [
     '## Attached context',
-    'The user attached these Obsidian notes as context for this message. Read any that are relevant before responding:',
-    ...entries.map((entry) => `- [[${entry.link}]] — ${entry.path}`)
+    'The user attached these Obsidian files as context for this message. Read or inspect any that are relevant before responding:',
+    ...entries.map((entry) => `- ${entry.kind === 'file' ? entry.link : `[[${entry.link}]]`} — ${entry.path}`)
   ].join('\n');
 }
 

@@ -39,7 +39,8 @@ export class NotePickerModal extends Modal {
     app: App,
     private readonly files: TFile[],
     private readonly onChoose: (file: TFile) => void,
-    private readonly heading = 'Choose a Markdown note'
+    private readonly heading = 'Choose a Markdown note',
+    private readonly searchLabel = 'Markdown notes'
   ) {
     super(app);
   }
@@ -49,14 +50,14 @@ export class NotePickerModal extends Modal {
     contentEl.empty();
     contentEl.addClass('ovk-note-picker');
     this.setTitle(this.heading);
-    const search = contentEl.createEl('input', { type: 'search', attr: { placeholder: 'Search Markdown notes' } });
+    const search = contentEl.createEl('input', { type: 'search', attr: { placeholder: `Search ${this.searchLabel}` } });
     const results = contentEl.createDiv({ cls: 'ovk-note-picker-results' });
     const render = () => {
       const needle = search.value.trim().toLowerCase();
       const matches = this.files.filter((file) => !needle || file.path.toLowerCase().includes(needle)).slice(0, 80);
       results.empty();
       if (!matches.length) {
-        results.createDiv({ cls: 'ovk-note-picker-empty', text: 'No matching Markdown notes.' });
+        results.createDiv({ cls: 'ovk-note-picker-empty', text: `No matching ${this.searchLabel.toLowerCase()}.` });
         return;
       }
       for (const file of matches) {
@@ -78,6 +79,79 @@ export class NotePickerModal extends Modal {
   onClose(): void {
     this.contentEl.empty();
   }
+}
+
+/** Explicit confirmation for reversible-but-destructive issue/session actions. */
+export class ConfirmActionModal extends Modal {
+  constructor(
+    app: App,
+    private readonly heading: string,
+    private readonly message: string,
+    private readonly confirmLabel: string,
+    private readonly onConfirm: () => void | Promise<void>,
+    private readonly dangerous = true
+  ) {
+    super(app);
+  }
+
+  onOpen(): void {
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.addClass('ovk-modal', 'ovk-confirm-modal');
+    this.setTitle(this.heading);
+    contentEl.createEl('p', { text: this.message });
+    const actions = contentEl.createDiv({ cls: 'ovk-modal-actions' });
+    const cancel = actions.createEl('button', { text: 'Cancel', attr: { type: 'button' } });
+    cancel.onclick = () => this.close();
+    const confirm = actions.createEl('button', {
+      text: this.confirmLabel,
+      cls: this.dangerous ? 'mod-warning' : 'mod-cta',
+      attr: { type: 'button' }
+    });
+    confirm.onclick = () => {
+      confirm.disabled = true;
+      void Promise.resolve(this.onConfirm()).finally(() => this.close());
+    };
+    window.setTimeout(() => cancel.focus(), 0);
+  }
+
+  onClose(): void { this.contentEl.empty(); }
+}
+
+export class TextInputModal extends Modal {
+  constructor(
+    app: App,
+    private readonly heading: string,
+    private readonly label: string,
+    private readonly initial: string,
+    private readonly onSubmit: (value: string) => void | Promise<void>
+  ) { super(app); }
+
+  onOpen(): void {
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.addClass('ovk-modal', 'ovk-text-input-modal');
+    this.setTitle(this.heading);
+    const input = labelledInput(contentEl, this.label, this.initial);
+    const actions = contentEl.createDiv({ cls: 'ovk-modal-actions' });
+    const cancel = actions.createEl('button', { text: 'Cancel', attr: { type: 'button' } });
+    cancel.onclick = () => this.close();
+    const save = actions.createEl('button', { text: 'Save', cls: 'mod-cta', attr: { type: 'button' } });
+    const submit = () => {
+      const value = input.value.trim();
+      if (!value) return;
+      save.disabled = true;
+      void Promise.resolve(this.onSubmit(value)).finally(() => this.close());
+    };
+    save.onclick = submit;
+    input.onkeydown = (event) => {
+      if (event.key === 'Enter') { event.preventDefault(); submit(); }
+      else if (event.key === 'Escape') this.close();
+    };
+    window.setTimeout(() => { input.focus(); input.select(); }, 0);
+  }
+
+  onClose(): void { this.contentEl.empty(); }
 }
 
 export class NewIssueModal extends Modal {

@@ -4,6 +4,12 @@ const {
   newAgentSession,
   readAgentSessions,
   replaceAgentSession,
+  renameAgentSession,
+  setAgentSessionArchived,
+  deleteAgentSession,
+  selectedAgentSessionId,
+  agentSessionRestartDisposition,
+  reconcileAgentSessionAfterRestart,
   sessionTitle,
   visibleAgentSessions,
   hasRunningAgentSession,
@@ -51,6 +57,75 @@ test('registry rejects malformed rows, retains archived history, and patches imm
   assert.equal(patched[0].phase, 'running');
   assert.equal(patched[0].title, 'A fresh task title');
   assert.equal(sessions[0].phase, 'done');
+});
+
+test('registry preserves provider-native runner metadata separately from transcript identity', () => {
+  const threadId = '019f72de-0b94-7842-849d-c61547cb9b52';
+  const sessions = readAgentSessions([{
+    id,
+    title: 'Codex work',
+    agent: 'codex',
+    model: 'default',
+    effort: 'high',
+    started: true,
+    phase: 'done',
+    runner: {
+      owner: 'foreground',
+      providerSessionId: threadId,
+      resolvedModel: 'gpt-5.6-terra',
+      updated: '2026-07-18T08:00:00.000Z',
+      resumed: true
+    }
+  }], defaults);
+  assert.equal(sessions[0].id, id, 'card/transcript UUID remains stable');
+  assert.equal(sessions[0].runner.providerSessionId, threadId);
+  assert.equal(sessions[0].runner.resolvedModel, 'gpt-5.6-terra');
+  assert.equal(sessions[0].runner.owner, 'foreground');
+  assert.equal(sessions[0].runner.resumed, true);
+});
+
+test('rename/archive/delete primitives are safe metadata operations with selection fallback', () => {
+  const secondId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+  const first = { ...newAgentSession({ id, agent: 'claude-code', model: 'default', effort: 'high', now: 'old' }), phase: 'done' };
+  const running = { ...newAgentSession({ id: secondId, agent: 'codex', model: 'default', effort: 'high', now: 'old' }), phase: 'running' };
+
+  const renamed = renameAgentSession([first, running], id, '  Review the diff  ', 'new');
+  assert.equal(renamed[0].title, 'Review the diff');
+  assert.equal(renamed[0].updated, 'new');
+  assert.equal(renameAgentSession(renamed, id, '   ', 'later'), renamed, 'blank rename keeps the current title');
+
+  const archived = setAgentSessionArchived(renamed, id, true, 'archive-time');
+  assert.equal(archived[0].archived, true);
+  assert.equal(setAgentSessionArchived(archived, secondId, true, 'nope'), archived, 'a live runner cannot be hidden');
+  assert.equal(selectedAgentSessionId(archived, id), secondId, 'selection falls back to a visible tab');
+
+  assert.equal(deleteAgentSession(archived, secondId), archived, 'a live session cannot be deleted');
+  const deleted = deleteAgentSession(archived, id);
+  assert.deepEqual(deleted.map((session) => session.id), [secondId]);
+  assert.equal(selectedAgentSessionId(deleted, id), secondId);
+});
+
+test('restart reconciliation reattaches detached work but stops foreground ownership honestly', () => {
+  const now = '2026-07-18T08:30:00.000Z';
+  const base = { ...newAgentSession({ id, agent: 'codex', model: 'default', effort: 'high', now: 'old' }), started: true, phase: 'running' };
+  const foreground = { ...base, runner: { owner: 'foreground', providerSessionId: 'thread-7', updated: 'old' } };
+  assert.equal(agentSessionRestartDisposition(foreground), 'stop-foreground');
+  const stopped = reconcileAgentSessionAfterRestart(foreground, null, now);
+  assert.equal(stopped.phase, 'stopped');
+  assert.equal(stopped.runner.providerSessionId, 'thread-7', 'future Codex turns may still resume the saved thread');
+
+  const detached = { ...base, agent: 'claude-code', runner: { owner: 'detached', providerSessionId: id, updated: 'old' } };
+  assert.equal(agentSessionRestartDisposition(detached, { phase: 'running', pid: 42 }), 'reattach');
+  const reattached = reconcileAgentSessionAfterRestart(detached, { phase: 'running', pid: 42, resolvedModel: 'claude-opus-4-6', updated: now }, now);
+  assert.equal(reattached.phase, 'running');
+  assert.equal(reattached.runner.pid, 42);
+  assert.equal(reattached.runner.resolvedModel, 'claude-opus-4-6');
+
+  assert.equal(agentSessionRestartDisposition(detached, { phase: 'done' }), 'settle');
+  assert.equal(reconcileAgentSessionAfterRestart(detached, { phase: 'done', updated: now }, now).phase, 'done');
+  assert.equal(agentSessionRestartDisposition(detached, null), 'missing-detached');
+  assert.equal(reconcileAgentSessionAfterRestart(detached, null, now), detached, 'missing runtime evidence is not guessed');
+  assert.equal(agentSessionRestartDisposition({ ...base, runner: undefined }), 'inspect-legacy');
 });
 
 test('only a durable running session makes a card visibly active', () => {

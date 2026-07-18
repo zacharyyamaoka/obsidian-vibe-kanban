@@ -1,21 +1,28 @@
 import { Keymap, MarkdownView, Menu, Notice, Platform, Plugin, TFile, TFolder, WorkspaceLeaf, normalizePath, setIcon } from 'obsidian';
 import { VIBE_KANBAN_AGENT_VIEW_TYPE, VibeKanbanAgentView } from './agent-chat-view';
 import { ClaudeBridge, buildSelfHealPrompt, subscriptionEnv, type SpawnLike } from './agent-bridge';
-import { backgroundJobPath, backgroundQueuePath, backgroundRunPath, backgroundRunsDir, isBackgroundFollowUpQueue, isBackgroundRunActive, isBackgroundRunState, type BackgroundFollowUpQueue, type BackgroundRunJob, type BackgroundRunState } from './agent-background';
+import { appendBackgroundQueuedMessage, backgroundDecisionPath, backgroundJobPath, backgroundQueuePath, backgroundRunPath, backgroundRunsDir, cancelBackgroundQueuedMessage, editBackgroundQueuedMessage, isBackgroundFollowUpQueue, isBackgroundRunActive, isBackgroundRunState, listBackgroundQueuedMessages, reorderBackgroundQueuedMessage, type BackgroundFollowUpQueue, type BackgroundQueuedMessageEdit, type BackgroundRunJob, type BackgroundRunState, type IdentifiedBackgroundQueuedMessage } from './agent-background';
 import { VIBE_KANBAN_AI_VIEW_TYPE, VibeKanbanAiView } from './ai-view';
 import { isSessionId, newSessionId, resumePlan, sessionShellCommand, startPlan, terminalArgv } from './agent-session';
 import { VIBE_KANBAN_BASE_VIEW_TYPE, VibeKanbanBasesView } from './bases-board';
 import { inlineBoardEmbed, inlineBoardInsertion, joinVaultPath, parentFolder, renderVibeKanbanBase, safeBoardName } from './board-template';
 import { discoverProjects, type ProjectRef } from './projects';
-import { hasRunningAgentSession, readAgentSessions, replaceAgentSession, shouldMoveIssueToReview, type AgentSessionPhase, type AgentSessionRecord } from './session-registry';
+import { agentSessionRestartDisposition, hasRunningAgentSession, readAgentSessions, reconcileAgentSessionAfterRestart, replaceAgentSession, shouldMoveIssueToReview, type AgentSessionPhase, type AgentSessionRecord } from './session-registry';
 import type { EditorView } from '@codemirror/view';
-import { agentLabel, asString, asStringList, buildIssuePrompt, defaultAgentContextBody, setAgentContextProperty, isAiChatLink, nextSessionDefaults, priorityLabel, stripWikiSyntax, type SessionDefaultChoice } from './core';
+import { agentLabel, asString, asStringList, buildIssuePrompt, defaultAgentContextBody, setAgentContextProperty, isAiChatLink, nextSessionDefaults, priorityLabel, stripFrontmatter, stripWikiSyntax, type SessionDefaultChoice } from './core';
 import { issueCardEditorExtension, refreshCardEffect } from './edit-card';
 import { IssueStore } from './issue-store';
-import { TranscriptStore } from './transcript-store';
-import { NewBoardModal, NewIssueModal } from './modals';
+import { TranscriptStore, transcriptEndsWithQuestion } from './transcript-store';
+import { ConfirmActionModal, NewBoardModal, NewIssueModal } from './modals';
 import { DEFAULT_SETTINGS, ObsidianVibeKanbanSettingTab } from './settings';
-import { ISSUE_MARKER, ISSUE_PROPERTIES, STATUS_DEFINITIONS, type AgentKind, type BoardFilter, type Effort, type IssuePriority, type IssueStatus, type NewBoardInput, type NewIssueInput, type ObsidianVibeKanbanSettings, type OpenTarget, type StatusDefinition } from './types';
+import { ISSUE_MARKER, ISSUE_PROPERTIES, STATUS_DEFINITIONS, type AgentKind, type AttentionReason, type BoardFilter, type Effort, type IssuePriority, type IssueStatus, type NewBoardInput, type NewIssueInput, type ObsidianVibeKanbanSettings, type OpenTarget, type StatusDefinition } from './types';
+import { KanbanNotificationService, type NotificationEvent } from './notifications';
+import { ReviewCommentStore } from './review-comments';
+import { VIBE_KANBAN_TRIAGE_VIEW_TYPE, VibeKanbanTriageView } from './triage-view';
+import { VIBE_KANBAN_WORKBENCH_VIEW_TYPE, VibeKanbanWorkbenchView } from './workbench-view';
+import { LocalProcessRegistry, type CommandExecutor, type ProcessRegistrySnapshot } from './git-workspace';
+import { createNodeCommandExecutor, createNodeProcessSpawner, isRuntimePidAlive } from './runtime-adapters';
+import { buildIssueRelationGraph, planTrashIssue, type MarkdownIssueRecord, type MetadataPatch } from './issue-relations';
 
 /**
  * Per-provider effort scales (Faster → Smarter), each matching that CLI's exact
@@ -137,6 +144,10 @@ function formatCardDate(value: string): string {
   return value.replace('T', ' ').slice(0, 16).trim();
 }
 
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 /** The worker's short `starting` lease is visibly active from the card's point of view. */
 function agentPhaseForBackgroundRun(phase: BackgroundRunState['phase']): AgentSessionPhase {
   return phase === 'starting' ? 'running' : phase;
@@ -151,6 +162,10 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
   transcripts!: TranscriptStore;
   /** Vault-relative directory shared by the UI transcript reader and detached worker. */
   transcriptDir = '';
+  gitExecutor: CommandExecutor | null = null;
+  processes: LocalProcessRegistry | null = null;
+  reviewComments!: ReviewCommentStore;
+  notifications!: KanbanNotificationService;
   private healedEventTypes = new Set<string>();
   private healBridge: ClaudeBridge | null = null;
   /** Short-TTL cache of the account plan-usage limits (`claude -p "/usage"`), shared
@@ -158,6 +173,7 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
   private usageCache: { at: number; limits: UsageLimit[] } | null = null;
   /** Prevent overlapping file-system reconciliation passes when a slow vault is busy. */
   private reconcilingBackgroundActivity = false;
+  private restartAuditPending = true;
   /**
    * Follow-up sends are asynchronous. Serialize each session's read/append/write
    * cycle so two quick presses of Send cannot both read the same old FIFO and
@@ -166,6 +182,7 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
   private readonly backgroundQueueWrites = new Map<string, Promise<number>>();
   /** The one canonical, right-sidebar home for all card-bound agent chats. */
   private agentDock: WorkspaceLeaf | null = null;
+  private workbenchLeaf: WorkspaceLeaf | null = null;
   /** Per-reading-view viewport aligners for empty issue notes. Weak ownership means
    * a discarded Obsidian leaf never keeps plugin state alive. */
   private readonly readingLauncherLayouts = new WeakMap<HTMLElement, { observer: ResizeObserver; scheduled: boolean }>();
@@ -184,6 +201,36 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
       },
       this.transcriptDir
     );
+    const pluginDataDir = normalizePath(`${this.app.vault.configDir}/plugins/${this.manifest.id}`);
+    this.gitExecutor = createNodeCommandExecutor();
+    this.reviewComments = new ReviewCommentStore(
+      {
+        exists: (path) => adapter.exists(path),
+        mkdir: (path) => adapter.mkdir(path),
+        read: (path) => adapter.read(path),
+        write: (path, data) => adapter.write(path, data)
+      },
+      normalizePath(`${pluginDataDir}/review-comments`)
+    );
+    this.notifications = new KanbanNotificationService(() => this.settings);
+    const processSpawner = createNodeProcessSpawner();
+    if (processSpawner) {
+      const processPath = normalizePath(`${pluginDataDir}/processes.json`);
+      this.processes = new LocalProcessRegistry(processSpawner, {
+        maxLogAgeMs: this.settings.processLogRetentionDays * 24 * 60 * 60 * 1_000,
+        store: {
+          load: async (): Promise<ProcessRegistrySnapshot | null> => {
+            try {
+              if (!(await adapter.exists(processPath))) return null;
+              return JSON.parse(await adapter.read(processPath)) as ProcessRegistrySnapshot;
+            } catch { return null; }
+          },
+          save: (snapshot) => adapter.write(processPath, JSON.stringify(snapshot))
+        },
+        isPidAlive: isRuntimePidAlive
+      });
+      await this.processes.restore();
+    }
 
     this.addSettingTab(new ObsidianVibeKanbanSettingTab(this.app, this));
     this.registerBasesView(VIBE_KANBAN_BASE_VIEW_TYPE, {
@@ -229,6 +276,8 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     });
     this.registerView(VIBE_KANBAN_AI_VIEW_TYPE, (leaf) => new VibeKanbanAiView(leaf, this));
     this.registerView(VIBE_KANBAN_AGENT_VIEW_TYPE, (leaf) => new VibeKanbanAgentView(leaf, this));
+    this.registerView(VIBE_KANBAN_TRIAGE_VIEW_TYPE, (leaf) => new VibeKanbanTriageView(leaf, this));
+    this.registerView(VIBE_KANBAN_WORKBENCH_VIEW_TYPE, (leaf) => new VibeKanbanWorkbenchView(leaf, this));
     // A workspace saved before this refactor can still contain the lightweight
     // legacy AI summary dock. Migrate that leaf on layout restore so there is one
     // card-aware right-panel surface rather than two competing AI experiences.
@@ -253,6 +302,7 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     // A dedicated, always-works entry to the project-gated New Session composer,
     // so starting a new session is one obvious click regardless of the active note.
     this.addRibbonIcon('square-plus', 'Vibe Kanban: new AI session', () => void this.openNewSessionComposer());
+    this.addRibbonIcon('panel-left', 'Vibe Kanban workspace triage', () => void this.openTriage());
     this.registerMarkdownPostProcessor((el, context) => this.renderIssueCard(el, context.sourcePath));
     // Live Preview (edit mode) renders the same card via a CodeMirror widget.
     this.registerEditorExtension(issueCardEditorExtension(this));
@@ -369,6 +419,36 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
       name: 'Add agent context to all issue cards',
       callback: () => void this.backfillAgentContext()
     });
+    this.addCommand({
+      id: 'open-workbench',
+      name: 'Open workbench for the active issue',
+      checkCallback: (checking) => {
+        const file = this.app.workspace.getActiveFile();
+        if (!file || !this.isIssueFile(file)) return false;
+        if (!checking) void this.openWorkbench(file);
+        return true;
+      }
+    });
+    this.addCommand({ id: 'open-workspace-triage', name: 'Open global workspace triage', callback: () => void this.openTriage() });
+    this.addCommand({
+      id: 'duplicate-active-issue',
+      name: 'Duplicate the active issue',
+      checkCallback: (checking) => {
+        const file = this.app.workspace.getActiveFile();
+        if (!file || !this.isIssueFile(file)) return false;
+        if (!checking) void this.duplicateIssue(file);
+        return true;
+      }
+    });
+    this.addCommand({
+      id: 'enable-desktop-notifications',
+      name: 'Enable desktop notifications',
+      callback: () => void this.notifications.requestPermission().then((permission) => new Notice(`Desktop notification permission: ${permission}.`))
+    });
+  }
+
+  onunload(): void {
+    void this.processes?.flush();
   }
 
   async loadSettings(): Promise<void> {
@@ -377,6 +457,8 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
       ...DEFAULT_SETTINGS,
       ...saved,
       knownWorkspaces: saved?.knownWorkspaces ?? [],
+      agentProfiles: Array.isArray(saved?.agentProfiles) ? saved.agentProfiles : DEFAULT_SETTINGS.agentProfiles,
+      promptTags: Array.isArray(saved?.promptTags) ? saved.promptTags : DEFAULT_SETTINGS.promptTags,
       nextIssueNumber: Math.max(1, saved?.nextIssueNumber ?? DEFAULT_SETTINGS.nextIssueNumber)
     };
   }
@@ -465,6 +547,7 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     userText: string;
     prompt: string;
     effort: string;
+    model?: string;
   }): Promise<number> {
     if (!isSessionId(input.session) || !input.userText.trim() || !input.prompt.trim()) return 0;
     const previous = this.backgroundQueueWrites.get(input.session) ?? Promise.resolve(0);
@@ -473,19 +556,16 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
       const runsDir = backgroundRunsDir(this.transcriptDir);
       try { await adapter.mkdir(runsDir); } catch { /* already exists */ }
       const current = await this.getBackgroundQueue(input.session);
-      const messages = current && current.issuePath === input.issuePath ? current.messages : [];
-      const queue: BackgroundFollowUpQueue = {
-        version: 1,
-        session: input.session,
-        issuePath: input.issuePath,
-        messages: [...messages, {
-          userText: input.userText,
-          prompt: input.prompt,
-          effort: input.effort,
-          queuedAt: Date.now()
-        }],
-        updated: Date.now()
-      };
+      const base: BackgroundFollowUpQueue = current && current.issuePath === input.issuePath
+        ? current
+        : { version: 1, session: input.session, issuePath: input.issuePath, messages: [], updated: Date.now() };
+      const queue = appendBackgroundQueuedMessage(base, {
+        userText: input.userText,
+        prompt: input.prompt,
+        effort: input.effort,
+        model: input.model,
+        queuedAt: Date.now()
+      });
       await adapter.write(backgroundQueuePath(this.transcriptDir, input.session), JSON.stringify(queue));
       return queue.messages.length;
     });
@@ -495,6 +575,45 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     } finally {
       if (this.backgroundQueueWrites.get(input.session) === append) this.backgroundQueueWrites.delete(input.session);
     }
+  }
+
+  async listBackgroundFollowUps(session: string): Promise<IdentifiedBackgroundQueuedMessage[]> {
+    return listBackgroundQueuedMessages(await this.getBackgroundQueue(session));
+  }
+
+  /** Serialize queue edits against quick Send/edit/reorder clicks. */
+  private async mutateBackgroundQueue(
+    session: string,
+    mutate: (queue: BackgroundFollowUpQueue) => BackgroundFollowUpQueue
+  ): Promise<IdentifiedBackgroundQueuedMessage[]> {
+    if (!isSessionId(session)) return [];
+    const previous = this.backgroundQueueWrites.get(session) ?? Promise.resolve(0);
+    let result: IdentifiedBackgroundQueuedMessage[] = [];
+    const write = previous.catch(() => 0).then(async () => {
+      const current = await this.getBackgroundQueue(session);
+      if (!current) return 0;
+      const next = mutate(current);
+      await this.app.vault.adapter.write(backgroundQueuePath(this.transcriptDir, session), JSON.stringify(next));
+      result = listBackgroundQueuedMessages(next);
+      return result.length;
+    });
+    this.backgroundQueueWrites.set(session, write);
+    try { await write; } finally {
+      if (this.backgroundQueueWrites.get(session) === write) this.backgroundQueueWrites.delete(session);
+    }
+    return result;
+  }
+
+  async editBackgroundFollowUp(session: string, id: string, patch: BackgroundQueuedMessageEdit): Promise<IdentifiedBackgroundQueuedMessage[]> {
+    return this.mutateBackgroundQueue(session, (queue) => editBackgroundQueuedMessage(queue, id, patch));
+  }
+
+  async cancelBackgroundFollowUp(session: string, id: string): Promise<IdentifiedBackgroundQueuedMessage[]> {
+    return this.mutateBackgroundQueue(session, (queue) => cancelBackgroundQueuedMessage(queue, id));
+  }
+
+  async reorderBackgroundFollowUp(session: string, id: string, toIndex: number): Promise<IdentifiedBackgroundQueuedMessage[]> {
+    return this.mutateBackgroundQueue(session, (queue) => reorderBackgroundQueuedMessage(queue, id, toIndex));
   }
 
   /** Old cards used `claude`; render them as the canonical Claude Code provider. */
@@ -548,6 +667,7 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
   private async reconcileBackgroundActivity(): Promise<void> {
     if (this.reconcilingBackgroundActivity) return;
     this.reconcilingBackgroundActivity = true;
+    const auditRestart = this.restartAuditPending;
     try {
       const issues = await this.store.all();
       for (const issue of issues) {
@@ -556,16 +676,66 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
         for (const session of issue.sessions) {
           if (session.phase !== 'running' || !isSessionId(session.id)) continue;
           const run = await this.getBackgroundRun(session.id);
-          if (!run || run.issuePath !== issue.path) continue;
-          const phase = agentPhaseForBackgroundRun(run.phase);
-          if (phase !== 'running') await this.reconcileAgentSession(file, session.id, phase);
+          if (run?.pendingApproval && run.issuePath === issue.path) {
+            await this.setIssueAttention(
+              file,
+              'approval',
+              run.pendingApproval.title || 'Agent approval requested',
+              'attention'
+            );
+          }
+          const observation = run && run.issuePath === issue.path ? {
+            phase: run.phase,
+            pid: run.pid,
+            providerSessionId: run.providerSessionId,
+            resolvedModel: run.resolvedModel,
+            updated: new Date(run.updated).toISOString()
+          } : null;
+          const disposition = agentSessionRestartDisposition(session, observation);
+          if (auditRestart && disposition === 'stop-foreground') {
+            const next = reconcileAgentSessionAfterRestart(session, observation, new Date().toISOString());
+            await this.store.update(file, { sessions: replaceAgentSession(issue.sessions, session.id, next) });
+            continue;
+          }
+          if (session.runner?.owner === 'detached' && observation) {
+            const next = reconcileAgentSessionAfterRestart(session, observation, new Date().toISOString());
+            if (next.phase !== session.phase || JSON.stringify(next.runner) !== JSON.stringify(session.runner)) {
+              await this.store.update(file, { sessions: replaceAgentSession(issue.sessions, session.id, next) });
+            }
+            if (next.phase !== 'running' && run) {
+              await this.reconcileAgentSession(file, session.id, next.phase);
+              await this.settleBackgroundAttention(file, session.id, run);
+            }
+          } else if (!session.runner && run && run.issuePath === issue.path) {
+            const phase = agentPhaseForBackgroundRun(run.phase);
+            if (phase !== 'running') {
+              await this.reconcileAgentSession(file, session.id, phase);
+              await this.settleBackgroundAttention(file, session.id, run);
+            }
+          }
         }
       }
     } catch (error) {
       console.error('Obsidian Vibe Kanban could not reconcile background agent activity', error);
     } finally {
+      this.restartAuditPending = false;
       this.reconcilingBackgroundActivity = false;
     }
+  }
+
+  private async settleBackgroundAttention(file: TFile, sessionId: string, run: BackgroundRunState): Promise<void> {
+    if (run.phase === 'error') {
+      await this.setIssueAttention(file, 'failure', run.error || 'The agent turn failed. Open the session for details.');
+      return;
+    }
+    if (run.phase !== 'done') return;
+    const asksQuestion = transcriptEndsWithQuestion(await this.transcripts.load(sessionId));
+    await this.setIssueAttention(
+      file,
+      asksQuestion ? 'question' : 'review',
+      asksQuestion ? 'The agent completed its turn with a question.' : 'Agent turn completed and is ready for review.',
+      asksQuestion ? 'attention' : 'completion'
+    );
   }
 
   /**
@@ -573,7 +743,7 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
    * owns the CLI and is the only writer of its transcript while it is active, so a
    * quit/restart cannot terminate or truncate the turn.
    */
-  async startBackgroundRun(input: Omit<BackgroundRunJob, 'version' | 'transcriptPath' | 'runtimePath' | 'queuePath'>): Promise<BackgroundRunState | null> {
+  async startBackgroundRun(input: Omit<BackgroundRunJob, 'version' | 'transcriptPath' | 'runtimePath' | 'queuePath' | 'decisionPath'>): Promise<BackgroundRunState | null> {
     if (!isSessionId(input.session)) return null;
     const active = await this.getBackgroundRun(input.session);
     if (isBackgroundRunActive(active)) return active;
@@ -597,6 +767,10 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
       session: input.session,
       issuePath: input.issuePath,
       phase: 'starting',
+      owner: 'detached',
+      provider: input.provider ?? 'claude-code',
+      providerSessionId: input.providerSessionId,
+      requestedModel: input.model,
       updated: Date.now()
     };
     const job: BackgroundRunJob = {
@@ -604,7 +778,8 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
       version: 1,
       transcriptPath: absolute(normalizePath(`${this.transcriptDir}/${input.session}.json`)),
       runtimePath: absolute(runtimeRelativePath),
-      queuePath: absolute(backgroundQueuePath(this.transcriptDir, input.session))
+      queuePath: absolute(backgroundQueuePath(this.transcriptDir, input.session)),
+      decisionPath: absolute(backgroundDecisionPath(this.transcriptDir, input.session))
     };
 
     // Persist intent before spawning. If Obsidian exits milliseconds later, the
@@ -662,7 +837,7 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
             ...state,
             phase: 'error',
             updated: Date.now(),
-            error: 'The background worker exited before it started Claude.'
+            error: `The background worker exited before it started ${input.provider === 'codex' ? 'Codex' : 'Claude'}.`
           };
           await adapter.write(runtimeRelativePath, JSON.stringify(failed));
         })();
@@ -687,6 +862,19 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     } catch {
       return false;
     }
+  }
+
+  /** Deliver an approval decision to a detached provider without owning its stdin. */
+  async approveBackgroundRun(session: string, requestId: string, decision: 'accept' | 'acceptForSession' | 'decline'): Promise<boolean> {
+    const run = await this.getBackgroundRun(session);
+    if (!run || !isBackgroundRunActive(run) || !run.pendingApproval || run.pendingApproval.requestId !== requestId) return false;
+    try {
+      await this.app.vault.adapter.write(
+        backgroundDecisionPath(this.transcriptDir, session),
+        JSON.stringify({ version: 1, session, requestId, decision, updated: Date.now() })
+      );
+      return true;
+    } catch { return false; }
   }
 
   /**
@@ -811,6 +999,140 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
       if (autoStart) await leaf.view.kickoff();
     }
     await this.app.workspace.revealLeaf(leaf);
+  }
+
+  async prefillAgent(file: TFile, text: string): Promise<void> {
+    await this.openAgentChat(file);
+    const view = this.agentView();
+    if (view) view.prefill(text);
+  }
+
+  async openWorkbench(file: TFile): Promise<void> {
+    const existing = this.app.workspace.getLeavesOfType(VIBE_KANBAN_WORKBENCH_VIEW_TYPE)[0];
+    const leaf = existing ?? this.workbenchLeaf ?? this.app.workspace.getLeaf(true);
+    this.workbenchLeaf = leaf;
+    await leaf.setViewState({ type: VIBE_KANBAN_WORKBENCH_VIEW_TYPE, active: true, state: { path: file.path } });
+    if (leaf.view instanceof VibeKanbanWorkbenchView) await leaf.view.showIssue(file);
+    await this.app.workspace.revealLeaf(leaf);
+  }
+
+  async openTriage(): Promise<void> {
+    const existing = this.app.workspace.getLeavesOfType(VIBE_KANBAN_TRIAGE_VIEW_TYPE)[0];
+    const leaf = existing ?? this.app.workspace.getLeftLeaf(false);
+    if (!leaf) { new Notice('Could not open the Vibe Kanban triage sidebar.'); return; }
+    if (!existing) await leaf.setViewState({ type: VIBE_KANBAN_TRIAGE_VIEW_TYPE, active: true });
+    await this.app.workspace.revealLeaf(leaf);
+  }
+
+  openIssueActions(file: TFile, event: MouseEvent): void {
+    const menu = new Menu();
+    menu.addItem((item) => item.setTitle('Open workbench').setIcon('panels-top-left').onClick(() => void this.openWorkbench(file)));
+    menu.addItem((item) => item.setTitle('Open agent').setIcon('bot').onClick(() => void this.openAgentChat(file)));
+    menu.addItem((item) => item.setTitle('Create sub-issue').setIcon('list-plus').onClick(() => this.openSubtask(file)));
+    menu.addSeparator();
+    menu.addItem((item) => item.setTitle('Duplicate issue').setIcon('copy-plus').onClick(() => void this.duplicateIssue(file)));
+    menu.addItem((item) => item.setTitle('Archive issue').setIcon('archive').onClick(() => void this.store.update(file, { archived: true }).then(() => new Notice(`Archived ${file.basename}.`))));
+    menu.addItem((item) => item.setTitle('Move to Obsidian trash…').setIcon('trash-2').onClick(() => this.confirmTrashIssue(file)));
+    menu.showAtMouseEvent(event);
+  }
+
+  openSubtask(file: TFile): void {
+    const frontmatter = this.app.metadataCache.getFileCache(file)?.frontmatter as Record<string, unknown> | undefined;
+    this.openSubtaskModal(file, frontmatter);
+  }
+
+  async duplicateIssue(file: TFile): Promise<TFile | null> {
+    try {
+      const issue = await this.store.toIssue(file);
+      const body = stripFrontmatter(await this.app.vault.cachedRead(file));
+      const folder = file.parent?.path === '/' ? '' : file.parent?.path;
+      const duplicate = await this.store.create({
+        title: `${file.basename} copy`,
+        description: body,
+        status: issue.status,
+        priority: issue.priority,
+        tags: issue.tags,
+        contexts: issue.contexts,
+        workspace: issue.workspace,
+        agent: issue.agent,
+        model: issue.model,
+        effort: issue.effort,
+        parent: issue.parent || undefined,
+        profile: issue.profile
+      }, folder);
+      await this.openIssue(duplicate, 'same', { focusTitle: true });
+      new Notice(`Duplicated ${file.basename}. Sessions, Git state, and typed relationships were reset.`);
+      return duplicate;
+    } catch (error) {
+      new Notice(`Could not duplicate the issue: ${errorMessage(error)}`);
+      return null;
+    }
+  }
+
+  confirmTrashIssue(file: TFile): void {
+    void this.issueRelationRecords().then(({ graph }) => {
+      const result = planTrashIssue(graph, file.path, { now: new Date().toISOString() });
+      if (!result.ok) { new Notice(result.errors.map((error) => error.message).join('\n')); return; }
+      const warning = result.plan.warnings.length ? ` ${result.plan.warnings.join(' ')}` : '';
+      new ConfirmActionModal(
+        this.app,
+        `Move “${file.basename}” to trash?`,
+        `This uses your Obsidian trash setting and cleans typed links only after the move succeeds.${warning}`,
+        'Move to trash',
+        async () => {
+          await this.app.fileManager.trashFile(file);
+          await this.applyMetadataPatches(result.plan.cleanupPatches);
+          new Notice(`Moved ${file.basename} to Obsidian trash.`);
+        }
+      ).open();
+    }).catch((error) => new Notice(errorMessage(error)));
+  }
+
+  async applyMetadataPatches(patches: MetadataPatch[]): Promise<void> {
+    for (const patch of patches) {
+      const file = this.app.vault.getAbstractFileByPath(patch.path);
+      if (!(file instanceof TFile)) continue;
+      await this.app.fileManager.processFrontMatter(file, (frontmatter) => {
+        for (const [key, value] of Object.entries(patch.set)) frontmatter[key] = value;
+        for (const key of patch.remove ?? []) delete frontmatter[key];
+        frontmatter[ISSUE_PROPERTIES.modified] = new Date().toISOString();
+      });
+    }
+  }
+
+  private async issueRelationRecords(): Promise<{ records: MarkdownIssueRecord[]; graph: ReturnType<typeof buildIssueRelationGraph> }> {
+    const issues = await this.store.all();
+    const records: MarkdownIssueRecord[] = await Promise.all(issues.map(async (issue) => {
+      const file = this.app.vault.getAbstractFileByPath(issue.path);
+      return {
+        path: issue.path,
+        basename: issue.basename,
+        frontmatter: file instanceof TFile
+          ? { ...((this.app.metadataCache.getFileCache(file)?.frontmatter as Record<string, unknown> | undefined) ?? {}) }
+          : {},
+        body: file instanceof TFile ? await this.app.vault.cachedRead(file) : ''
+      };
+    }));
+    return { records, graph: buildIssueRelationGraph(records) };
+  }
+
+  async setIssueAttention(
+    file: TFile,
+    reason: Exclude<AttentionReason, ''>,
+    detail: string,
+    event: NotificationEvent = 'attention'
+  ): Promise<void> {
+    const issue = await this.store.toIssue(file);
+    if (issue.needsAttention && issue.attentionReason === reason && issue.attentionDetail === detail) return;
+    await this.store.update(file, { needsAttention: true, attentionReason: reason, attentionDetail: detail });
+    if (!this.settings.quietMode) new Notice(`${file.basename}: ${detail}`);
+    this.notifications.emit(event, `${file.basename} · ${reason}`, detail);
+  }
+
+  async clearIssueAttention(file: TFile): Promise<void> {
+    const issue = await this.store.toIssue(file);
+    if (!issue.needsAttention && !issue.attentionReason && !issue.attentionDetail) return;
+    await this.store.update(file, { needsAttention: false, attentionReason: '', attentionDetail: '' });
   }
 
   /**
@@ -1506,6 +1828,13 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     setIcon(agentButton.createSpan({ cls: 'ovk-render-chip-icon' }), 'bot');
     agentButton.createSpan({ text: 'Agent' });
     agentButton.onclick = () => void this.openAgentChat(file);
+    const workbenchButton = actions.createEl('button', { cls: 'ovk-render-chip-button', attr: { type: 'button', title: 'Open Git, review, process, and relationship workbench' } });
+    setIcon(workbenchButton.createSpan({ cls: 'ovk-render-chip-icon' }), 'panels-top-left');
+    workbenchButton.createSpan({ text: 'Workbench' });
+    workbenchButton.onclick = () => void this.openWorkbench(file);
+    const moreButton = actions.createEl('button', { cls: 'ovk-render-chip-button', attr: { type: 'button', title: 'Issue actions', 'aria-label': 'Issue actions' } });
+    setIcon(moreButton, 'ellipsis');
+    moreButton.onclick = (event) => this.openIssueActions(file, event);
 
     // — pills: the properties that actually matter, re-rendered clearly —
     const pills = card.createDiv({ cls: 'ovk-render-pills' });
@@ -1535,6 +1864,16 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
       activity.createSpan({ text: 'Working' });
       activity.onclick = () => void this.openAgentChat(file);
     }
+    if (frontmatter?.[ISSUE_PROPERTIES.needsAttention] === true || asString(frontmatter?.[ISSUE_PROPERTIES.needsAttention]).toLowerCase() === 'true') {
+      const reason = asString(frontmatter?.[ISSUE_PROPERTIES.attentionReason], 'attention');
+      const attention = pills.createEl('button', {
+        cls: 'ovk-render-pill ovk-render-attention',
+        attr: { type: 'button', title: asString(frontmatter?.[ISSUE_PROPERTIES.attentionDetail], `Needs ${reason}`) }
+      });
+      setIcon(attention.createSpan({ cls: 'ovk-render-pill-icon' }), 'bell-ring');
+      attention.createSpan({ text: `Needs ${reason}` });
+      attention.onclick = () => void this.openAgentChat(file);
+    }
 
     const priority = asString(frontmatter?.[ISSUE_PROPERTIES.priority], 'none');
     if (priority !== 'none') {
@@ -1561,6 +1900,18 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
     const agentPill = pills.createDiv({ cls: 'ovk-render-pill' });
     setIcon(agentPill.createSpan({ cls: 'ovk-render-pill-icon' }), 'bot');
     agentPill.createSpan({ text: agentBits });
+    const blockers = asStringList(frontmatter?.[ISSUE_PROPERTIES.blockedBy]);
+    if (blockers.length || frontmatter?.[ISSUE_PROPERTIES.blocked] === true) {
+      const blockedPill = pills.createDiv({ cls: 'ovk-render-pill ovk-render-blocked' });
+      setIcon(blockedPill.createSpan({ cls: 'ovk-render-pill-icon' }), 'circle-slash-2');
+      blockedPill.createSpan({ text: blockers.length ? `Blocked by ${blockers.length}` : 'Blocked' });
+    }
+    const pr = asString(frontmatter?.[ISSUE_PROPERTIES.pullRequest]);
+    if (pr) {
+      const prPill = pills.createDiv({ cls: 'ovk-render-pill', attr: { title: pr } });
+      setIcon(prPill.createSpan({ cls: 'ovk-render-pill-icon' }), 'git-pull-request');
+      prPill.createSpan({ text: asString(frontmatter?.[ISSUE_PROPERTIES.pullRequestState], 'PR') });
+    }
 
     // — contexts + tags —
     const contexts = asStringList(frontmatter?.[ISSUE_PROPERTIES.contexts]);
@@ -1853,7 +2204,10 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
           // Re-clamp the effort into the new provider's scale so the card never holds
           // a level that provider's CLI would reject (e.g. Codex `ultra` → Claude `max`).
           const effort = clampEffort(asString(frontmatter?.[ISSUE_PROPERTIES.effort], 'high') || 'high', EFFORT_SCALES[value]);
-          this.commitLauncherLabel(file, word, label, PROVIDER_LABELS[value], () => this.store.update(file, { agent: value, effort }));
+          const currentModel = asString(frontmatter?.[ISSUE_PROPERTIES.model], 'default') || 'default';
+          const knownElsewhere = Object.values(MODEL_PRESETS).some((models) => models.includes(currentModel));
+          const model = currentModel === 'default' || MODEL_PRESETS[value].includes(currentModel) || !knownElsewhere ? currentModel : 'default';
+          this.commitLauncherLabel(file, word, label, PROVIDER_LABELS[value], () => this.store.update(file, { agent: value, effort, model }));
           void this.rememberSessionDefaults({ agent: value, effort });
         };
       }
