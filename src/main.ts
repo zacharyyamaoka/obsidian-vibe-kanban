@@ -10,6 +10,7 @@ import { discoverProjects, type ProjectRef } from './projects';
 import { agentSessionRestartDisposition, hasRunningAgentSession, readAgentSessions, reconcileAgentSessionAfterRestart, replaceAgentSession, shouldMoveIssueToReview, type AgentSessionPhase, type AgentSessionRecord } from './session-registry';
 import type { EditorView } from '@codemirror/view';
 import { agentLabel, asString, asStringList, buildIssuePrompt, defaultAgentContextBody, setAgentContextProperty, isAiChatLink, nextSessionDefaults, priorityLabel, stripFrontmatter, stripWikiSyntax, type SessionDefaultChoice } from './core';
+import { cardOpenState } from './card-open';
 import { issueCardEditorExtension, refreshCardEffect } from './edit-card';
 import { IssueStore } from './issue-store';
 import { TranscriptStore, transcriptEndsWithQuestion } from './transcript-store';
@@ -890,10 +891,7 @@ export default class ObsidianVibeKanbanPlugin extends Plugin {
   async openIssue(file: TFile, target?: OpenTarget, opts?: { focusTitle?: boolean }): Promise<void> {
     const resolved = target ?? (this.settings.openNewCardInNewWindow ? 'window' : 'same');
     const leaf = this.leafForTarget(resolved);
-    const openState = opts?.focusTitle
-      ? { active: true, state: { mode: 'source' }, eState: { rename: 'all' } }
-      : undefined;
-    await leaf.openFile(file, openState);
+    await leaf.openFile(file, cardOpenState(!!opts?.focusTitle));
     await this.app.workspace.revealLeaf(leaf);
   }
 

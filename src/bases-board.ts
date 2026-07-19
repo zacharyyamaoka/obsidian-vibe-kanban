@@ -9,6 +9,7 @@ import {
   setIcon
 } from 'obsidian';
 import { agentLabel, setAgentContextProperty, stripWikiSyntax } from './core';
+import { openFreshCard } from './card-open';
 import { folderFromInFolderFilter } from './board-template';
 import { CardDragManager } from './drag';
 import type ObsidianVibeKanbanPlugin from './main';
@@ -620,12 +621,15 @@ export class VibeKanbanBasesView extends BasesView {
       await this.plugin.ensureAgentContextNote();
       await this.plugin.app.vault.process(file, (data) => setAgentContextProperty(data, this.plugin.settings.agentContextNote));
     }
-    // This is a modal-less "Untitled" quick-create, so land the cursor on the inline
-    // title (selected) exactly like Ctrl+N — the user names the card without a second click.
-    await this.plugin.openIssue(file, undefined, { focusTitle: true });
-    // The card stays a normal note; the card-aware right dock is now the only place
-    // an agent is started or resumed, so opening a new card reveals it immediately.
-    await this.plugin.openAgentChat(file);
+    // This is a modal-less "Untitled" quick-create. Reveal the card-aware right dock
+    // FIRST, then land the cursor on the inline title (selected) exactly like Ctrl+N,
+    // so the user names the card without a second click. Order matters: activating the
+    // dock takes focus, so it must run before the title focus, never after, or the
+    // rename selection is stolen and nothing is highlighted (regression OVK-53).
+    await openFreshCard({
+      revealAgentDock: () => this.plugin.openAgentChat(file),
+      focusCardTitle: () => this.plugin.openIssue(file, undefined, { focusTitle: true })
+    });
   }
 
   /**
