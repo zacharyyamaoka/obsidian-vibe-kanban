@@ -1,2 +1,5 @@
 node_modules/
 .test-dist/
+dist/
+# machine-local path to the vault plugin dir this repo builds into (see esbuild.config.mjs)
+.ovk-install-dir

@@ -4,12 +4,22 @@ import path from 'node:path';
 import process from 'node:process';
 
 const root = path.resolve(import.meta.dirname);
-// Default: deploy into the live vault's plugin dir. Override with OVK_INSTALL_DIR
-// to build into an isolated test vault (see the /headless-obsidian workflow) so a
-// dev build doesn't hot-reload the live Obsidian.
-const installDir = process.env.OVK_INSTALL_DIR
-  ? path.resolve(process.env.OVK_INSTALL_DIR)
-  : path.resolve(root, '../../../.obsidian/plugins/obsidian-vibe-kanban');
+// Where to deploy the built plugin, resolved in priority order. This repo lives
+// outside any vault, so the dev vault path is per-machine rather than relative:
+//   1. OVK_INSTALL_DIR env var — an isolated test vault (see /headless-obsidian),
+//      so a dev build doesn't hot-reload your live Obsidian.
+//   2. a git-ignored `.ovk-install-dir` file holding the target plugin dir, e.g.
+//      /path/to/vault/.obsidian/plugins/obsidian-vibe-kanban — set once per machine.
+//   3. ./dist inside this repo — safe default for a fresh clone or CI.
+async function resolveInstallDir() {
+  if (process.env.OVK_INSTALL_DIR) return path.resolve(process.env.OVK_INSTALL_DIR);
+  try {
+    const configured = (await fs.readFile(path.join(root, '.ovk-install-dir'), 'utf8')).trim();
+    if (configured) return path.resolve(root, configured);
+  } catch { /* no local override file — fall through to ./dist */ }
+  return path.resolve(root, 'dist');
+}
+const installDir = await resolveInstallDir();
 const watch = process.argv[2] === 'watch';
 
 const context = await esbuild.context({

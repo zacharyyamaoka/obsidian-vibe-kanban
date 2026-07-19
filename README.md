@@ -120,12 +120,24 @@ The agent chat borrows obsidian-copilot's side-integrations and Cursor's context
 ## Develop and validate
 
 ```bash
-cd 'Projects/Obsidian Vibe Kanban/plugin'
+git clone https://github.com/zacharyyamaoka/obsidian-vibe-kanban.git
+cd obsidian-vibe-kanban
 npm install
+
+# Point the build at your vault's plugin dir (once per machine):
+echo '/path/to/your/vault/.obsidian/plugins/obsidian-vibe-kanban' > .ovk-install-dir
+
 npm run verify
 ```
 
-`npm run verify` type-checks, runs the focused core behavior tests, and builds directly to `.obsidian/plugins/obsidian-vibe-kanban/`. Reload it in the running app with:
+`npm run verify` type-checks, runs the focused core behavior tests, and builds the
+plugin to the deploy target. The target is resolved in this order (see `esbuild.config.mjs`):
+
+1. `OVK_INSTALL_DIR` env var — an isolated test vault (used by the `/headless-obsidian` workflow).
+2. the git-ignored `.ovk-install-dir` file — your live vault's `.obsidian/plugins/obsidian-vibe-kanban/`.
+3. `./dist` — safe default for a fresh clone or CI.
+
+After a build, reload it in the running app with:
 
 ```bash
 obsidian plugin:reload id=obsidian-vibe-kanban
